@@ -1,0 +1,11 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "packages/ssn_common",
+        "packages/ssn_director",
+        "packages/ssn_blueprint",
+        "packages/ssn_hooks",
+        "packages/ssn_memory_mcp",
+        "packages/ssn_canvas"
+    ]
+}

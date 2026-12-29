@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Zero-CDN SVG and offline HTML architecture/flow diagram compiler for ssn-canvas.
+namespace ssn_canvas
+
+pub struct DiagramNode {
+    pub id: str,
+    pub label: str,
+    pub sub: str,
+    pub tier: u64,
+}
+
+pub struct DiagramEdge {
+    pub from_id: str,
+    pub to_id: str,
+    pub label: str,
+}
+
+pub struct DiagramSpec {
+    pub title: str,
+    pub kind: str,
+    pub nodes: Vec<DiagramNode>,
+    pub edges: Vec<DiagramEdge>,
+}
+
+pub fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn utf8_k(raw: [u8]) -> str {
+    let opt: Option<str> = try std.text.from_utf8_slice(raw)
+    opt ?? ""
+}
+
+priv fn c_s(c: std.json.Cursor) -> str {
+    let opt: Option<str> = try c.as_str()
+    opt ?? ""
+}
+
+priv fn c_u(c: std.json.Cursor, fallback: u64) -> u64 {
+    let opt: Option<u64> = try c.as_u64()
+    opt ?? fallback
+}
+
+pub fn parse_diagram_spec(raw: str) -> DiagramSpec fails { std.json.Bad, std.Malformed } {
+    let trimmed = raw.trim()
+    if (trimmed.len() == 0u64) { fail std.Malformed { at: 0u64 } }
+    let title = "Architecture Diagram"
+    let kind = "architecture"
+    let nodes: Vec<DiagramNode> = []
+    let edges: Vec<DiagramEdge> = []
+    if (trimmed.starts_with("{")) {
+        let bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        while (true) {
+            match cur.next_field()? {
+                .Some(f) => {
+                    let k = utf8_k(f.key_raw)
+                    if (k == "title") { title = c_s(f.value) }
+                    else if (k == "kind") { kind = c_s(f.value) }
+                    else if (k == "nodes") {
+                        let nc = f.value
+                        while (true) {
+                            match nc.next_elem()? {
+                                .Some(el) => {
+                                    let ec = el
+                                    let nid = ""
+                                    let nlbl = ""
+                                    let nsub = ""
+                                    let ntier: u64 = 0u64
+                                    while (true) {
+                                        match ec.next_field()? {
+                                            .Some(nf) => {
+                                                let nk = utf8_k(nf.key_raw)
+                                                if (nk == "id") { nid = c_s(nf.value) }
+                                                else if (nk == "label") { nlbl = c_s(nf.value) }
+                                                else if (nk == "sub") { nsub = c_s(nf.value) }
+                                                else if (nk == "tier") { ntier = c_u(nf.value, 0u64) }
+                                            },
+                                            .None => break,
+                                        }
+                                    }
+                                    if (nid.len() > 0u64) {
+                                        nodes.push(DiagramNode { id: nid.clone(), label: if (nlbl.len() > 0u64) { nlbl } else { nid }, sub: nsub, tier: ntier })
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    } else if (k == "edges") {
+                        let egc = f.value
+                        while (true) {
+                            match egc.next_elem()? {
+                                .Some(el) => {
+                                    let ec = el
+                                    let fid = ""
+                                    let tid = ""
+                                    let elbl = ""
+                                    while (true) {
+                                        match ec.next_field()? {
+                                            .Some(ef) => {
+                                                let ek = utf8_k(ef.key_raw)
+                                                if (ek == "from") { fid = c_s(ef.value) }
+                                                else if (ek == "to") { tid = c_s(ef.value) }
+                                                else if (ek == "label") { elbl = c_s(ef.value) }
+                                            },
+                                            .None => break,
+                                        }
+                                    }
+                                    if (fid.len() > 0u64 && tid.len() > 0u64) {
+                                        edges.push(DiagramEdge { from_id: fid, to_id: tid, label: elbl })
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    }
+                },
+                .None => break,
+            }
+        }
+    } else {
+        for line in trimmed.lines() {
+            let t = line.trim()
+            if (t.starts_with("# ")) { title = t[2u64..t.len()].trim() }
+            else if (t.contains("->")) {
+                let idx = ssn_common.find_opt(t, "->", 0u64) ?? continue
+                let lhs = t[0u64..idx].clone().replace("-", "").trim()
+                let rhs = t[(idx + 2u64)..t.len()].trim()
+                if (lhs.len() > 0u64 && rhs.len() > 0u64) {
+                    edges.push(DiagramEdge { from_id: lhs.clone(), to_id: rhs.clone(), label: "" })
+                    let has_l = false
+                    let has_r = false
+                    for nd in nodes { if (nd.id == lhs) { has_l = true }; if (nd.id == rhs) { has_r = true } }
+                    if (!has_l) { nodes.push(DiagramNode { id: lhs.clone(), label: lhs, sub: "", tier: 0u64 }) }
+                    if (!has_r) { nodes.push(DiagramNode { id: rhs.clone(), label: rhs, sub: "", tier: 1u64 }) }
+                }
+            }
+        }
+    }
+    if (nodes.len() == 0u64) { fail std.Malformed { at: 0u64 } }
+    DiagramSpec { title, kind, nodes, edges }
+}
+
+priv fn find_node_pos(nodes: [DiagramNode], id: str, cols: u64) -> (u64, u64) {
+    for i in 0..nodes.len() {
+        if (nodes[i].id == id) {
+            let col = i % cols
+            let row = i / cols
+            return (40u64 + col * 240u64, 60u64 + row * 120u64)
+        }
+    }
+    (40u64, 60u64)
+}
+
+pub fn compile_diagram_svg(spec: DiagramSpec) -> str {
+    let n = spec.nodes.len()
+    let cols: u64 = if (n < 3u64) { if (n == 0u64) { 1u64 } else { n } } else { 3u64 }
+    let rows = (n + cols - 1u64) / cols
+    let width = 80u64 + cols * 240u64
+    let height = 100u64 + rows * 120u64
+    let parts: Vec<str> = [
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${width} ${height}\" width=\"${width}\" height=\"${height}\" role=\"img\" aria-label=\"${escape_html(spec.title)}\">",
+        "<defs><marker id=\"arr\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#C9410C\"/></marker></defs>",
+        "<rect width=\"100%\" height=\"100%\" fill=\"#0E1013\" rx=\"12\"/>",
+        "<text x=\"32\" y=\"34\" fill=\"#F9F9F8\" font-family=\"system-ui,sans-serif\" font-size=\"18\" font-weight=\"600\">${escape_html(spec.title)}</text>",
+    ]
+    for e in spec.edges {
+        let (x1, y1) = find_node_pos(spec.nodes.view_of(), e.from_id, cols)
+        let (x2, y2) = find_node_pos(spec.nodes.view_of(), e.to_id, cols)
+        let ax = x1 + 190u64
+        let ay = y1 + 36u64
+        let bx = x2
+        let by = y2 + 36u64
+        parts.push("<line x1=\"${ax}\" y1=\"${ay}\" x2=\"${bx}\" y2=\"${by}\" stroke=\"#C9410C\" stroke-width=\"2\" marker-end=\"url(#arr)\"/>")
+        if (e.label.len() > 0u64) {
+            let mx = (ax + bx) / 2u64
+            let my = (ay + by) / 2u64 - 6u64
+            parts.push("<text x=\"${mx}\" y=\"${my}\" text-anchor=\"middle\" fill=\"#D6D8DC\" font-family=\"system-ui,sans-serif\" font-size=\"11\">${escape_html(e.label)}</text>")
+        }
+    }
+    for i in 0..n {
+        let nd = spec.nodes[i]
+        let (x, y) = find_node_pos(spec.nodes.view_of(), nd.id, cols)
+        parts.push("<g><rect x=\"${x}\" y=\"${y}\" width=\"190\" height=\"72\" rx=\"8\" fill=\"#1A1E24\" stroke=\"#3A414D\" stroke-width=\"1.5\"/>")
+        parts.push("<text x=\"${x + 14u64}\" y=\"${y + 30u64}\" fill=\"#F9F9F8\" font-family=\"system-ui,sans-serif\" font-size=\"14\" font-weight=\"600\">${escape_html(nd.label)}</text>")
+        if (nd.sub.len() > 0u64) {
+            parts.push("<text x=\"${x + 14u64}\" y=\"${y + 52u64}\" fill=\"#9AA3B2\" font-family=\"system-ui,sans-serif\" font-size=\"11\">${escape_html(nd.sub)}</text>")
+        }
+        parts.push("</g>")
+    }
+    parts.push("</svg>")
+    std.text.join(parts, "\n")
+}
+
+pub fn render_diagram_html(spec: DiagramSpec) -> str {
+    let svg = compile_diagram_svg(spec)
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${escape_html(spec.title)}</title><style>body{margin:0;background:#090B0D;color:#F9F9F8;font-family:system-ui,sans-serif;padding:24px}main{max-width:1100px;margin:0 auto}h1{font-size:20px;margin:0 0 12px}.meta{color:#9AA3B2;font-size:13px;margin-bottom:16px}.wrap{overflow:auto;border:1px solid #2A3038;border-radius:12px;padding:12px;background:#0E1013}</style></head><body><main><h1>${escape_html(spec.title)}</h1><p class=\"meta\">Offline SVG (${escape_html(spec.kind)}): ${spec.nodes.len()} nodes, ${spec.edges.len()} edges</p><div class=\"wrap\">${svg}</div></main></body></html>\n"
+}

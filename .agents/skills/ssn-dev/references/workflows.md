@@ -7,20 +7,20 @@ Companion playbook for `ssn-dev`.
 | Level | Scope | Required Pre-Edit Alignment | Verification Gate |
 | --- | --- | --- | --- |
 | **L0** | Read-only trace, audit, research | State question and target modules | Cite exact files, lines, and command outputs |
-| **L1** | Single-module localized fix | 1-2 line contract summary inline | Targeted test plus `verify-governance.mjs` |
-| **L2** | Multi-file feature, fix, or refactor | Socratic frontier check + tracer-bullet slice DAG | Full suite, `diff-review.mjs`, and `arch-seam-audit.mjs` |
+| **L1** | Single-module localized fix | 1-2 line contract summary inline | Targeted test plus `.blood-bin/ssn-blueprint verify` |
+| **L2** | Multi-file feature, fix, or refactor | Socratic frontier check + tracer-bullet slice DAG | Full suite, `.blood-bin/ssn-blueprint diff-review`, and `.blood-bin/ssn-blueprint seam-audit` |
 | **L3** | Architecture, schema, or wide refactor | 3-constraint seam competition, ADR, migration plan | Full suite, strict seam/diff review, and `.ai/` sync |
 
 ## 2. Socratic Frontier Interview Protocol (`init` & `L2`/`L3`)
 
-1. **Fact Lookup First:** Never ask the user a factual question the repository already answers. Dispatch `ssn-explorer` or run `repo-map.mjs` first.
-2. **Unblocked Decision Frontier:** Map open design choices as a dependency tree. Ask **only** the unblocked frontier questions in the current round—defer dependent sub-questions until their parent decision lands.
+1. **Fact Lookup First:** Never ask the user a factual question the repository already answers. Dispatch `ssn-explorer` or run `.blood-bin/ssn-blueprint repo-map` first.
+2. **Unblocked Decision Frontier:** Map open design choices as a dependency tree. Ask **only** the unblocked frontier questions in the current round; defer dependent sub-questions until their parent decision lands.
 3. **Recommended Default Per Question:** Pair every numbered question with a concrete recommended answer so a single confirmation resolves the default path.
 4. **Inline Domain & ADR Capture:** As terms and irreversible trade-offs settle, update `.ai/06-domain-glossary.md` (canonical terms + disallowed synonyms + rejected-scope ledger) and `.ai/04-decisions.md` (only when hard to reverse, non-obvious, and a real trade-off).
 
 ## 3. Brownfield Onboarding Protocol
 
-1. Run `node .agents/skills/ssn-dev/scripts/repo-map.mjs --json` and `node .agents/skills/ssn-dev/scripts/arch-seam-audit.mjs --json`.
+1. Run `.blood-bin/ssn-blueprint repo-map --json` and `.blood-bin/ssn-blueprint seam-audit --json`.
 2. Dispatch `ssn-spec-miner` (read-only) to extract `[REQ-XXX]` (`WHEN -> THEN`) behaviors and `[BB-XXX]` invariants anchored to source and test files.
 3. Populate `.ai/01-architecture.md` through `.ai/05-patterns.md` (plus `.ai/06-domain-glossary.md` when `--role architect` is active) strictly from verified facts, flagging untested critical paths explicitly.
 
@@ -40,7 +40,7 @@ When business state transitions or UI hierarchy cannot be settled reliably in pr
 
 ## 6. Five-Gate Scientific Bug Diagnosis & Regression Bisect
 
-1. **Red Signal Gate:** Construct and run one fast command (`node --test`, CLI fixture, HTTP repro, or `git bisect run`) that fails deterministically on the exact reported symptom.
+1. **Red Signal Gate:** Construct and run one fast command (`BLOOD_CPU=generic blood test`, CLI fixture, HTTP repro, or `git bisect run`) that fails deterministically on the exact reported symptom.
 2. **Minimize:** Remove non-essential inputs one at a time until every remaining element is load-bearing.
 3. **Hypothesize (3-5 Ranked):** Formulate 3 to 5 falsifiable predictions before instrumenting code.
 4. **Single-Variable Probes:** Instrument one boundary at a time with a unique diagnostic prefix (or use `git bisect start HEAD <good-ref> && git bisect run <cmd>`), then remove all temporary probes before committing.
@@ -48,5 +48,5 @@ When business state transitions or UI hierarchy cannot be settled reliably in pr
 
 ## 7. Post-Green Simplify Pass & Environment Retro
 
-1. **Simplify:** Flatten unnecessary nesting, delete dead exports, keep cohesive modules `<= 300` lines without creating shallow pass-through wrappers, and re-run tests + `diff-review.mjs --strict`.
-2. **Environment Retro:** After sessions that hit friction, ask what environment upgrade prevents repeat mistakes: promote mechanical checks into `verify-governance.mjs`, `arch-seam-audit.mjs`, or unit tests; keep `AGENTS.md` concise, positively phrased, and pointer-driven.
+1. **Simplify:** Flatten unnecessary nesting, delete dead exports, keep cohesive modules `<= 300` lines without creating shallow pass-through wrappers, and re-run tests + `.blood-bin/ssn-blueprint diff-review --json`.
+2. **Environment Retro:** After sessions that hit friction, ask what environment upgrade prevents repeat mistakes: promote mechanical checks into `.blood-bin/ssn-blueprint verify`, `seam-audit`, or Blood tests; keep `AGENTS.md` concise, positively phrased, and pointer-driven.

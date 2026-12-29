@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Hash-cached segment normalization, sidechain ducking, loudnorm, dual export, and archive commands.
+namespace ssn_director
+
+@derive(std.Json, Eq, Show)
+pub struct SegCacheMeta {
+    pub cache_key: str,
+    pub duration: f64,
+    pub was_trimmed: bool,
+    pub head_guarded: bool,
+    pub tail_guarded: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TimelineEntry {
+    pub shot: u64,
+    pub start: f64,
+    pub end: f64,
+    pub duration: f64,
+}
+
+pub struct AssembleOpts {
+    pub slug: str,
+    pub aspect: str,
+    pub clips: Vec<str>,
+    pub allow_partial: bool,
+    pub music: str,
+    pub music_db: f64,
+    pub music_unducked_db: f64,
+    pub duck_music: bool,
+    pub voiceover: str,
+    pub end_card: str,
+    pub end_card_sec: f64,
+    pub trim_head: f64,
+    pub trim_tail: f64,
+    pub cut_on_action: bool,
+    pub fade_ms: u64,
+    pub speech_guard_db: f64,
+    pub speech_guard: bool,
+    pub color_match: bool,
+    pub film_grain: bool,
+    pub share_copy: bool,
+    pub share_max_mb: f64,
+    pub captions_file: str,
+    pub burn_captions: bool,
+    pub fps: u64,
+    pub max_mb: f64,
+}
+
+priv fn median_f64(mut vals: Vec<f64>) -> f64 {
+    if (vals.len() == 0u64) { return 0.0 }
+    vals.sort_by { a, b => if (a < b) { std.Ordering.Less } else if (a > b) { std.Ordering.Greater } else { std.Ordering.Equal } }
+    vals[vals.len() / 2u64]
+}
+
+priv fn normalize_seg(src: str, dst: str, width: u64, height: u64, fps: u64, meta: MediaProbe, th: f64, tt: f64, fade_ms: u64, guard: bool, guard_db: f64, eq_f: str) -> (f64, bool, bool, bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let raw_d = if (meta.duration < 0.2) { 0.2 } else { meta.duration }
+    let eff_h = 0.0
+    let eff_t = 0.0
+    let h_guard = false
+    let t_guard = false
+    if ((th > 0.0 || tt > 0.0) && raw_d >= (th + tt + 1.5)) {
+        eff_h = th
+        eff_t = tt
+        if (guard && meta.has_audio) {
+            if (eff_h > 0.0 && measure_window_max_db(src, true, 0.0, eff_h + 0.05) >= guard_db) {
+                eff_h = 0.0
+                h_guard = true
+            }
+            let tail_st = if (raw_d > eff_t + 0.05) { raw_d - eff_t - 0.05 } else { 0.0 }
+            if (eff_t > 0.0 && measure_window_max_db(src, true, tail_st, eff_t + 0.05) >= guard_db) {
+                eff_t = 0.0
+                t_guard = true
+            }
+        }
+    }
+    let trimmed = eff_h > 0.0 || eff_t > 0.0
+    let dur = if (raw_d - eff_h - eff_t < 0.2) { 0.2 } else { raw_d - eff_h - eff_t }
+    let raw_fade = fade_ms.to_f64() / 1000.0
+    let fade_d = if (raw_fade < 0.01) { 0.01 } else if (raw_fade > dur / 4.0) { dur / 4.0 } else { raw_fade }
+    let fade_out = if (dur - fade_d < fade_d) { fade_d } else { dur - fade_d }
+
+    let vf_parts: Vec<str> = []
+    if (trimmed) { vf_parts.push("trim=start=${ssn_common.fmt_fixed(eff_h, 3u64)}:duration=${ssn_common.fmt_fixed(dur, 3u64)},setpts=PTS-STARTPTS") }
+    vf_parts.push("scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=${fps}")
+    if (eq_f.len() > 0u64) { vf_parts.push(eq_f.clone()) }
+    vf_parts.push("format=yuv420p")
+    let vf = std.text.join(vf_parts, ",")
+
+    let tmp = "${dst}.tmp.mp4"
+    let args: Vec<str> = ["-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-i", src.clone()]
+    if (meta.has_audio) {
+        let af_trim = if (trimmed) { "atrim=start=${ssn_common.fmt_fixed(eff_h, 3u64)}:duration=${ssn_common.fmt_fixed(dur, 3u64)},asetpts=PTS-STARTPTS," } else { "" }
+        let af = "aformat=sample_rates=48000:channel_layouts=stereo,${af_trim}apad=whole_dur=${ssn_common.fmt_fixed(dur, 3u64)},atrim=0:${ssn_common.fmt_fixed(dur, 3u64)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${ssn_common.fmt_fixed(fade_d, 3u64)}:curve=qsin,afade=t=out:st=${ssn_common.fmt_fixed(fade_out, 3u64)}:d=${ssn_common.fmt_fixed(fade_d, 3u64)}:curve=qsin"
+        args.push("-vf"); args.push(vf); args.push("-af"); args.push(af); args.push("-map"); args.push("0:v:0"); args.push("-map"); args.push("0:a:0")
+    } else {
+        args.push("-f"); args.push("lavfi"); args.push("-i"); args.push("anullsrc=channel_layout=stereo:sample_rate=48000")
+        args.push("-vf"); args.push(vf); args.push("-filter:a"); args.push("atrim=0:${ssn_common.fmt_fixed(dur, 3u64)},asetpts=PTS-STARTPTS")
+        args.push("-map"); args.push("0:v:0"); args.push("-map"); args.push("1:a:0")
+    }
+    args.push("-c:v"); args.push("libx264"); args.push("-preset"); args.push("fast"); args.push("-crf"); args.push("18")
+    args.push("-g"); args.push(std.text.show(fps)); args.push("-c:a"); args.push("aac"); args.push("-b:a"); args.push("192k")
+    args.push("-ar"); args.push("48000"); args.push("-ac"); args.push("2"); args.push("-t"); args.push(ssn_common.fmt_fixed(dur, 3u64)); args.push(tmp.clone())
+    let _ = run_proc_ok("ffmpeg", args.view_of())?
+    std.sys.Fs.rename(tmp, dst)?
+    (dur, trimmed, h_guard, t_guard)
+}
+
+priv fn load_cached_seg(seg_p: str, meta_p: str, key: str) -> Option<SegCacheMeta> needs { std.sys.Fs } {
+    let seg_st = match try std.sys.Fs.stat(seg_p) { .Ok(s) => s, .Err(_) => return .None }
+    if (seg_st.len == 0u64) { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(meta_p)
+    let raw = raw_opt ?? return .None
+    let cm = match try std.json.decode<SegCacheMeta>(raw) { .Ok(m) => m, .Err(_) => return .None }
+    if (cm.cache_key == key && cm.duration > 0.0) { .Some(cm) } else { .None }
+}
+
+pub fn cmd_assemble(ws_root: str, opts: AssembleOpts) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let th = if (opts.cut_on_action && opts.trim_head == 0.0 && opts.trim_tail == 0.0) { 0.10 } else { opts.trim_head }
+    let tt = if (opts.cut_on_action && opts.trim_head == 0.0 && opts.trim_tail == 0.0) { 0.15 } else { opts.trim_tail }
+    let dirs = ensure_story_dirs(ws_root, opts.slug)?
+    let (width, height) = aspect_dims(opts.aspect)?
+    let used_registry = opts.clips.len() == 0u64
+    let raw_clips = if (used_registry) { resolve_registered_clips(dirs.story, opts.allow_partial)? } else { opts.clips.clone() }
+    let clips: Vec<str> = []
+    for rc in raw_clips { clips.push(ssn_common.resolve_contained_file(rc, ws_root)?) }
+    let music_p = if (opts.music.len() > 0u64) { ssn_common.resolve_contained_file(opts.music, ws_root)? } else { "" }
+    let vo_p = if (opts.voiceover.len() > 0u64) { ssn_common.resolve_contained_file(opts.voiceover, ws_root)? } else { "" }
+    let ec_p = if (opts.end_card.len() > 0u64) { ssn_common.resolve_contained_file(opts.end_card, ws_root)? } else { "" }
+
+    let eq_filters: Vec<str> = Vec.filled(clips.len(), "")
+    if (opts.color_match && clips.len() >= 2u64) {
+        let ys: Vec<f64> = []
+        let ss: Vec<f64> = []
+        for i in 0..clips.len() {
+            let tmp_f = std.path.join(dirs.qa, ".cm_${ssn_common.pad2(i + 1u64)}.jpg")
+            extract_frame(clips[i], 0.15, tmp_f, true)?
+            let st = probe_frame_color_stats(tmp_f)?
+            let _ = match try std.sys.Fs.remove(tmp_f) { .Ok(_) => (), .Err(_) => () }
+            ys.push(st.yavg); ss.push(st.satavg)
+        }
+        let ys_c = ys.clone()
+        let ss_c = ss.clone()
+        let ty = median_f64(mut ys_c)
+        let ts = median_f64(mut ss_c)
+        for i in 0..clips.len() { eq_filters[i] = compute_color_match_eq(ys[i], ss[i], ty, ts) }
+    }
+
+    let segs: Vec<str> = []
+    let timeline: Vec<TimelineEntry> = []
+    let total_dur = 0.0
+    let trimmed_count: u64 = 0u64
+    let guarded_count: u64 = 0u64
+    let cached_count: u64 = 0u64
+    for i in 0..clips.len() {
+        let idx = i + 1u64
+        let meta = probe_media(clips[i])?
+        let seg_p = std.path.join(dirs.norm, "seg_${ssn_common.pad2(idx)}.mp4")
+        let meta_p = std.path.join(dirs.norm, "seg_${ssn_common.pad2(idx)}.meta.json")
+        let fp = ssn_common.fast_file_fingerprint(clips[i])?
+        let key = "${fp}|${width}|${height}|${opts.fps}|${ssn_common.fmt_fixed(th, 3u64)}|${ssn_common.fmt_fixed(tt, 3u64)}|${opts.speech_guard}|${ssn_common.fmt_fixed(opts.speech_guard_db, 2u64)}|${opts.fade_ms}|${eq_filters[i]}"
+        let seg_dur = 0.0
+        let was_tr = false
+        let hg = false
+        let tg = false
+        match load_cached_seg(seg_p, meta_p, key) {
+            .Some(cm) => { seg_dur = cm.duration; was_tr = cm.was_trimmed; hg = cm.head_guarded; tg = cm.tail_guarded; cached_count = cached_count + 1u64 },
+            .None => {
+                let (d, tr, h, t) = normalize_seg(clips[i], seg_p, width, height, opts.fps, meta, th, tt, opts.fade_ms, opts.speech_guard, opts.speech_guard_db, eq_filters[i])?
+                seg_dur = d; was_tr = tr; hg = h; tg = t
+                ssn_common.atomic_write_text(meta_p, "${std.json.encode<SegCacheMeta>(SegCacheMeta { cache_key: key, duration: d, was_trimmed: tr, head_guarded: h, tail_guarded: t })}\n")?
+            },
+        }
+        timeline.push(TimelineEntry { shot: idx, start: total_dur, end: total_dur + seg_dur, duration: seg_dur })
+        total_dur = total_dur + seg_dur
+        if (was_tr) { trimmed_count = trimmed_count + 1u64 }
+        if (hg || tg) { guarded_count = guarded_count + 1u64 }
+        segs.push(seg_p)
+    }
+
+    if (ec_p.len() > 0u64) {
+        let card_seg = std.path.join(dirs.norm, "seg_endcard.mp4")
+        let card_d = if (opts.end_card_sec < 0.5) { 0.5 } else { opts.end_card_sec }
+        let vf = "scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=${opts.fps},format=yuv420p"
+        let tmp_c = "${card_seg}.tmp.mp4"
+        let c_args = [
+            "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-t", ssn_common.fmt_fixed(card_d, 3u64), "-i", ec_p.clone(),
+            "-f", "lavfi", "-t", ssn_common.fmt_fixed(card_d, 3u64), "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-vf", vf, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            "-g", std.text.show(opts.fps), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-t", ssn_common.fmt_fixed(card_d, 3u64), tmp_c.clone(),
+        ]
+        let _ = run_proc_ok("ffmpeg", c_args)?
+        std.sys.Fs.rename(tmp_c, card_seg)?
+        timeline.push(TimelineEntry { shot: 0u64, start: total_dur, end: total_dur + card_d, duration: card_d })
+        total_dur = total_dur + card_d
+        segs.push(card_seg)
+    }
+
+    ssn_common.atomic_write_text(std.path.join(dirs.norm, "timeline.json"), "${std.json.encode<Vec<TimelineEntry>>(timeline)}\n")?
+    let concat_lines: Vec<str> = []
+    for s in segs { concat_lines.push("file '${s.replace("'", "'\\''")}'") }
+    let concat_txt = std.path.join(dirs.norm, "concat.txt")
+    ssn_common.atomic_write_text(concat_txt, "${std.text.join(concat_lines, "\n")}\n")?
+
+    let final_out = std.path.join(dirs.story, "final_story.mp4")
+    let tmp_out = "${final_out}.tmp.mp4"
+    let cmd: Vec<str> = ["-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_txt]
+    let fparts: Vec<str> = []
+    let v_map = "0:v:0"
+    if (opts.film_grain) {
+        fparts.push("[0:v]unsharp=3:3:0.35:3:3:0.0,noise=alls=3:allf=t+u,format=yuv420p[vout]")
+        v_map = "[vout]"
+    }
+    fparts.push("[0:a]aformat=sample_rates=48000:channel_layouts=stereo[a_base]")
+    let next_i: u64 = 1u64
+    let mus_i: u64 = 0u64
+    let has_mus = music_p.len() > 0u64
+    let vo_tag = ""
+    if (has_mus) { cmd.push("-stream_loop"); cmd.push("-1"); cmd.push("-i"); cmd.push(music_p.clone()); mus_i = next_i; next_i = next_i + 1u64 }
+    if (vo_p.len() > 0u64) {
+        cmd.push("-i"); cmd.push(vo_p.clone())
+        fparts.push("[${next_i}:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=${ssn_common.fmt_fixed(total_dur, 3u64)},atrim=0:${ssn_common.fmt_fixed(total_dur, 3u64)},asetpts=PTS-STARTPTS[a_vo]")
+        vo_tag = "[a_vo]"
+    }
+    let ducked = false
+    let fi = if (total_dur * 0.2 < 0.4) { total_dur * 0.2 } else { 0.4 }
+    let fo = if (total_dur * 0.3 < 1.2) { total_dur * 0.3 } else { 1.2 }
+    let fo_st = if (total_dur - fo < fi) { fi } else { total_dur - fo }
+    if (has_mus && opts.duck_music) {
+        if (vo_tag.len() > 0u64) { fparts.push("[a_base]${vo_tag}amix=inputs=2:duration=first:dropout_transition=0:normalize=0,asplit=2[a_fg_mix][a_fg_sc]") }
+        else { fparts.push("[a_base]asplit=2[a_fg_mix][a_fg_sc]") }
+        fparts.push("[${mus_i}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:${ssn_common.fmt_fixed(total_dur, 3u64)},asetpts=PTS-STARTPTS,volume=${ssn_common.fmt_fixed(opts.music_unducked_db, 2u64)}dB,afade=t=in:st=0:d=${ssn_common.fmt_fixed(fi, 3u64)},afade=t=out:st=${ssn_common.fmt_fixed(fo_st, 3u64)}:d=${ssn_common.fmt_fixed(fo, 3u64)}[a_mus_raw]")
+        fparts.push("[a_mus_raw][a_fg_sc]sidechaincompress=threshold=0.025:ratio=6:attack=60:release=550:level_sc=1[a_mus]")
+        fparts.push("[a_fg_mix][a_mus]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+        ducked = true
+    } else if (has_mus) {
+        fparts.push("[${mus_i}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:${ssn_common.fmt_fixed(total_dur, 3u64)},asetpts=PTS-STARTPTS,volume=${ssn_common.fmt_fixed(opts.music_db, 2u64)}dB,afade=t=in:st=0:d=${ssn_common.fmt_fixed(fi, 3u64)},afade=t=out:st=${ssn_common.fmt_fixed(fo_st, 3u64)}:d=${ssn_common.fmt_fixed(fo, 3u64)}[a_mus]")
+        fparts.push("[a_base][a_mus]${vo_tag}amix=inputs=${if (vo_tag.len() > 0u64) { 3u64 } else { 2u64 }}:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+    } else if (vo_tag.len() > 0u64) {
+        fparts.push("[a_base]${vo_tag}amix=inputs=2:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+    } else {
+        fparts.push("[a_base]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+    }
+
+    let safe_dur = if (total_dur < 1.0) { 1.0 } else { total_dur }
+    let tgt_kbps = ((opts.max_mb * 8192.0 * 0.92) / safe_dur).to_i64() - 160i64
+    let floor_kbps: i64 = if (opts.film_grain) { 2200i64 } else { 1500i64 }
+    let v_kbps = if (tgt_kbps < floor_kbps) { floor_kbps.to_u64() } else if (tgt_kbps > 8000i64) { 8000u64 } else { tgt_kbps.to_u64() }
+    let maxr = (v_kbps.to_f64() * 1.25).to_u64()
+    cmd.push("-filter_complex"); cmd.push(std.text.join(fparts, ";"))
+    cmd.push("-map"); cmd.push(v_map); cmd.push("-map"); cmd.push("[aout]")
+    cmd.push("-c:v"); cmd.push("libx264"); cmd.push("-preset"); cmd.push("fast"); cmd.push("-profile:v"); cmd.push("high"); cmd.push("-pix_fmt"); cmd.push("yuv420p")
+    cmd.push("-b:v"); cmd.push("${v_kbps}k"); cmd.push("-maxrate"); cmd.push("${maxr}k"); cmd.push("-bufsize"); cmd.push("${v_kbps * 2u64}k")
+    cmd.push("-c:a"); cmd.push("aac"); cmd.push("-b:a"); cmd.push("160k"); cmd.push("-ar"); cmd.push("48000"); cmd.push("-ac"); cmd.push("2"); cmd.push("-movflags"); cmd.push("+faststart")
+    cmd.push(tmp_out.clone())
+    let _ = run_proc_ok("ffmpeg", cmd.view_of())?
+    std.sys.Fs.rename(tmp_out, final_out)?
+
+    let final_meta = probe_media(final_out)?
+    let share_json = "null"
+    if (opts.share_copy) {
+        let se = export_share_copy(final_out, std.path.join(dirs.story, "final_share.mp4"), final_meta.duration, opts.aspect, opts.share_max_mb)?
+        share_json = "{\"path\":${std.json.encode<str>(se.path)},\"method\":\"${se.method}\",\"size_mb\":${ssn_common.fmt_fixed(se.size_mb, 2u64)},\"under_cap\":${se.under_cap}}"
+    }
+    let color_applied = false
+    for ef in eq_filters { if (opts.color_match && ef.len() > 0u64) { color_applied = true } }
+    "{\"ok\":true,\"output\":${std.json.encode<str>(final_out)},\"segments\":${segs.len()},\"used_take_registry\":${used_registry},\"cached_segments\":${cached_count},\"cut_on_action_trimmed_segments\":${trimmed_count},\"speech_guarded_segments\":${guarded_count},\"color_match_applied\":${color_applied},\"ducking_applied\":${ducked},\"film_grain_applied\":${opts.film_grain},\"duration\":${ssn_common.fmt_fixed(final_meta.duration, 3u64)},\"width\":${final_meta.width},\"height\":${final_meta.height},\"has_audio\":${final_meta.has_audio},\"share_copy\":${share_json},\"end_card_applied\":${ec_p.len() > 0u64}}"
+}

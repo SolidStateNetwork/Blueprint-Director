@@ -1,0 +1,10 @@
+Package {
+    name: "ssn_canvas"
+    src: "src"
+    entry: "ssn_canvas.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "ssn_common", caps: [.Fs, .Env, .Stdio, .Clock] }
+    ]
+}

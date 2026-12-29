@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Hook runtime configuration, harness normalization, and protocol response formatting.
+namespace ssn_hooks
+
+pub const MAX_HOOK_STDIN_BYTES: u64 = 1_048_576u64
+
+pub struct HookRuntime {
+    pub harness: str,
+    pub event_name: str,
+    pub profile: str,
+    pub mode: str,
+    pub role: str,
+    pub disabled_hooks: Set<str>,
+}
+
+pub struct HookEvent {
+    pub harness: str,
+    pub tool_name: str,
+    pub kind: str,
+    pub command: str,
+    pub target_paths: Vec<str>,
+    pub cwd: str,
+    pub event_name: str,
+    pub stop_loop_active: bool,
+}
+
+pub struct HookDecision {
+    pub decision: str,
+    pub hook_id: str,
+    pub reason: str,
+}
+
+pub fn allow() -> HookDecision {
+    HookDecision { decision: "allow", hook_id: "", reason: "" }
+}
+
+pub fn deny(hook_id: str, reason: str) -> HookDecision {
+    HookDecision { decision: "deny", hook_id: hook_id.clone(), reason: reason.clone() }
+}
+
+pub fn resolve_ws_root(candidate_cwd: str) -> str needs { std.sys.Fs } {
+    let t = candidate_cwd.trim()
+    let base = if (t.len() > 0u64) { t } else { "." }
+    let resolved = match try std.path.resolve(base) {
+        .Ok(p) => p,
+        .Err(_) => std.path.normalize(base),
+    }
+    if (ssn_common.basename(resolved) == ".agents") {
+        return match try std.path.parent(resolved) { .Ok(p) => p, .Err(_) => resolved }
+    }
+    resolved
+}
+
+priv fn is_valid_profile(p: str) -> bool {
+    p == "off" || p == "minimal" || p == "standard" || p == "strict"
+}
+
+priv fn is_valid_mode(m: str) -> bool {
+    m == "dev" || m == "review" || m == "research"
+}
+
+pub fn resolve_runtime(args: [str]) -> HookRuntime needs { std.sys.Env } {
+    let harness_env = std.sys.Env.var("SSN_HOOK_HARNESS") ?? "claude"
+    let harness = std.text.ascii_lower_str(harness_env.trim())
+    let event_name = ""
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        let a = args[i]
+        if (a.starts_with("--harness=")) {
+            harness = std.text.ascii_lower_str(a[10u64..a.len()].trim())
+        } else if (a == "--harness" && i + 1u64 < args.len()) {
+            harness = std.text.ascii_lower_str(args[i + 1u64].trim())
+            i = i + 1u64
+        } else if (a.starts_with("--event=")) {
+            event_name = a[8u64..a.len()].trim()
+        } else if (a == "--event" && i + 1u64 < args.len()) {
+            event_name = args[i + 1u64].trim()
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let enabled_raw = std.text.ascii_lower_str((std.sys.Env.var("SSN_HOOKS_ENABLED") ?? "true").trim())
+    let raw_prof = std.text.ascii_lower_str((std.sys.Env.var("SSN_HOOK_PROFILE") ?? "standard").trim())
+    let profile = if (enabled_raw == "0" || enabled_raw == "false" || enabled_raw == "no" || enabled_raw == "off") {
+        "off"
+    } else if (is_valid_profile(raw_prof)) {
+        raw_prof
+    } else {
+        "standard"
+    }
+    let raw_mode = std.text.ascii_lower_str((std.sys.Env.var("SSN_MODE") ?? "dev").trim())
+    let mode = if (is_valid_mode(raw_mode)) { raw_mode } else { "dev" }
+    let raw_role = std.text.ascii_lower_str((std.sys.Env.var("SSN_ROLE") ?? "developer").trim())
+    let role = if (raw_role.len() > 0u64) { raw_role } else { "developer" }
+    let disabled_hooks: Set<str> = Set.new()
+    let raw_dis = std.sys.Env.var("SSN_DISABLED_HOOKS") ?? ""
+    for part in raw_dis.split(",") {
+        let id = std.text.ascii_lower_str(part.trim())
+        if (id.len() > 0u64) { let _ = disabled_hooks.insert(id) }
+    }
+    let norm_harness = if (harness == "antigravity") { "antigravity" } else { "claude" }
+    HookRuntime { harness: norm_harness, event_name, profile, mode, role, disabled_hooks }
+}
+
+pub fn is_hook_active(hook_id: str, rt: HookRuntime, allow_minimal: bool) -> bool {
+    if (rt.profile == "off") { return false }
+    let id = std.text.ascii_lower_str(hook_id.trim())
+    if (id.len() > 0u64 && rt.disabled_hooks.contains(id)) { return false }
+    if (rt.profile == "minimal") { return allow_minimal }
+    rt.profile == "standard" || rt.profile == "strict"
+}
+
+priv fn is_agy_write(low: str) -> bool {
+    low == "write_to_file" || low == "write_file" || low == "create_file"
+}
+
+priv fn is_agy_edit(low: str) -> bool {
+    low == "replace_file_content" || low == "multi_replace_file_content" || low == "edit_file"
+}
+
+priv fn is_claude_edit(low: str) -> bool {
+    low == "edit" || low == "multiedit" || low == "notebookedit"
+}
+
+priv fn cursor_first_str(c: std.json.Cursor) -> str {
+    let opt: Option<str> = try c.as_str()
+    opt ?? ""
+}
+
+priv fn cursor_bool(c: std.json.Cursor) -> bool {
+    let opt: Option<bool> = try c.as_bool()
+    opt ?? false
+}
+
+priv fn utf8_key(raw: [u8]) -> str {
+    let opt: Option<str> = try std.text.from_utf8_slice(raw)
+    opt ?? ""
+}
+
+priv fn push_non_empty(mut out: Vec<str>, s: str) {
+    let t = s.trim()
+    if (t.len() > 0u64) {
+        for prev in out { if (prev == t) { return } }
+        out.push(t)
+    }
+}
+
+pub fn normalize_hook_input(raw_json: str, default_harness: str) -> HookEvent needs { std.sys.Fs } fails { std.json.Bad } {
+    let trimmed = raw_json.trim()
+    if (trimmed.len() == 0u64) {
+        return HookEvent { harness: default_harness.clone(), tool_name: "", kind: "other", command: "", target_paths: [], cwd: resolve_ws_root(""), event_name: "", stop_loop_active: false }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let has_agy = default_harness == "antigravity"
+    let tool_name = ""
+    let agy_tool_name = ""
+    let cmd = ""
+    let agy_cmd = ""
+    let cwd_raw = ""
+    let agy_cwd = ""
+    let ev_name = ""
+    let stop_active = false
+    let targets: Vec<str> = []
+    let agy_targets: Vec<str> = []
+
+    while (true) {
+        match cur.next_field()? {
+            .Some(f) => {
+                let k_opt: Option<str> = try std.text.from_utf8_slice(f.key_raw)
+                let k = k_opt ?? ""
+                if (k == "conversationId" || k == "workspacePaths") { has_agy = true }
+                if (k == "cwd") { cwd_raw = cursor_first_str(f.value) }
+                else if (k == "hookEventName" || k == "hook_event_name") { ev_name = cursor_first_str(f.value) }
+                else if (k == "stop_hook_active" || k == "continuationActive") { if (cursor_bool(f.value)) { stop_active = true } }
+                else if (k == "fullyIdle") { if (!cursor_bool(f.value)) { stop_active = true } }
+                else if (k == "tool_name" || k == "toolName") { tool_name = cursor_first_str(f.value) }
+                else if (k == "workspacePaths") {
+                    let wp = f.value
+                    while (true) {
+                        match wp.next_elem()? {
+                            .Some(el) => { if (agy_cwd.len() == 0u64) { agy_cwd = cursor_first_str(el) } },
+                            .None => break,
+                        }
+                    }
+                } else if (k == "toolCall") {
+                    has_agy = true
+                    let tc = f.value
+                    while (true) {
+                        match tc.next_field()? {
+                            .Some(tf) => {
+                                let tk = utf8_key(tf.key_raw)
+                                if (tk == "name") { agy_tool_name = cursor_first_str(tf.value) }
+                                else if (tk == "args") {
+                                    let args_c = tf.value
+                                    while (true) {
+                                        match args_c.next_field()? {
+                                            .Some(af) => {
+                                                let ak = utf8_key(af.key_raw)
+                                                if (ak == "CommandLine" || ak == "command") { agy_cmd = cursor_first_str(af.value) }
+                                                else if (ak == "Cwd") { agy_cwd = cursor_first_str(af.value) }
+                                                else if (ak == "TargetFile" || ak == "Path" || ak == "file_path" || ak == "path") { push_non_empty(mut agy_targets, cursor_first_str(af.value)) }
+                                            },
+                                            .None => break,
+                                        }
+                                    }
+                                }
+                            },
+                            .None => break,
+                        }
+                    }
+                } else if (k == "tool_input" || k == "toolInput") {
+                    let ti = f.value
+                    while (true) {
+                        match ti.next_field()? {
+                            .Some(tf) => {
+                                let tk = utf8_key(tf.key_raw)
+                                if (tk == "command") { cmd = cursor_first_str(tf.value) }
+                                else if (tk == "file_path" || tk == "filePath" || tk == "notebook_path" || tk == "path") { push_non_empty(mut targets, cursor_first_str(tf.value)) }
+                                else if (tk == "edits") {
+                                    let eds = tf.value
+                                    while (true) {
+                                        match eds.next_elem()? {
+                                            .Some(el) => {
+                                                let el_c = el
+                                                while (true) {
+                                                    match el_c.next_field()? {
+                                                        .Some(ef) => {
+                                                            let ek = utf8_key(ef.key_raw)
+                                                            if (ek == "file_path" || ek == "filePath") { push_non_empty(mut targets, cursor_first_str(ef.value)) }
+                                                        },
+                                                        .None => break,
+                                                    }
+                                                }
+                                            },
+                                            .None => break,
+                                        }
+                                    }
+                                }
+                            },
+                            .None => break,
+                        }
+                    }
+                }
+            },
+            .None => break,
+        }
+    }
+    if (has_agy) {
+        let low = std.text.ascii_lower_str(agy_tool_name)
+        let kind = if (low == "run_command") { "shell" } else if (is_agy_write(low)) { "write" } else if (is_agy_edit(low)) { "edit" } else { "other" }
+        let pick_cwd = if (agy_cwd.len() > 0u64) { agy_cwd } else { cwd_raw }
+        return HookEvent { harness: "antigravity", tool_name: agy_tool_name, kind, command: agy_cmd, target_paths: agy_targets, cwd: resolve_ws_root(pick_cwd), event_name: ev_name, stop_loop_active: stop_active }
+    }
+    let low = std.text.ascii_lower_str(tool_name)
+    let kind = if (low == "bash" || low == "powershell" || low == "shell") { "shell" } else if (low == "write") { "write" } else if (is_claude_edit(low)) { "edit" } else { "other" }
+    HookEvent { harness: "claude", tool_name, kind, command: cmd, target_paths: targets, cwd: resolve_ws_root(cwd_raw), event_name: ev_name, stop_loop_active: stop_active }
+}
+
+pub fn format_pre_tool_response(res: HookDecision, harness: str) -> (str, str, u8) {
+    let denied = res.decision == "deny"
+    let reason = if (res.reason.trim().len() > 0u64) { res.reason.trim() } else if (denied) { "Blocked by SSN guardrail." } else { "" }
+    if (harness == "antigravity") {
+        let json = if (denied) {
+            "{\"decision\":\"deny\",\"reason\":${std.json.encode<str>(reason)}}"
+        } else if (reason.len() > 0u64) {
+            "{\"decision\":\"allow\",\"reason\":${std.json.encode<str>(reason)}}"
+        } else {
+            "{\"decision\":\"allow\"}"
+        }
+        return (json, "", 0u8)
+    }
+    if (denied) { return ("", "[SSN Hook] ${reason}", 2u8) }
+    ("", "", 0u8)
+}
+
+pub fn format_lifecycle_response(event_name: str, context: str, continue_loop: bool, reason: str, harness: str) -> (str, str, u8) {
+    if (event_name == "SessionStart") {
+        let ctx = context.trim()
+        if (harness == "antigravity") {
+            if (ctx.len() == 0u64) { return ("{}", "", 0u8) }
+            return ("{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":${std.json.encode<str>(ctx)}}}]}", "", 0u8)
+        }
+        if (ctx.len() == 0u64) { return ("", "", 0u8) }
+        return ("{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":${std.json.encode<str>(ctx)}}}", "", 0u8)
+    }
+    let clean_r = if (reason.trim().len() > 0u64) { reason.trim() } else { "Resolve reported workspace hygiene issues before stopping." }
+    if (harness == "antigravity") {
+        if (continue_loop) { return ("{\"decision\":\"continue\",\"reason\":${std.json.encode<str>(clean_r)}}", "", 0u8) }
+        return ("{\"decision\":\"allow\"}", "", 0u8)
+    }
+    if (continue_loop) { return ("{\"decision\":\"block\",\"reason\":${std.json.encode<str>(clean_r)}}", "", 0u8) }
+    ("", "", 0u8)
+}

@@ -25,7 +25,7 @@ You compile verified security evidence receipts into standards-compliant technic
 ```markdown
 ## Verified Security Report
 
-### <Finding ID> — <Factual Title>
+### <Finding ID> - <Factual Title>
 - **Status**: `verified` | **CWE**: `CWE-<id>` | **CVSS v4.0**: `<vector>` (`<score> <severity>`)
 - **Evidence Receipts**: baseline `<sha256>` -> proof `<sha256>` (version `<n>`)
 - **Root Cause & Affected Boundary**: `<file:line or endpoint>`

@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Strict YAML frontmatter parser, JSON duplicate-key checker, and AGENTS.md Dev Profile loader.
+namespace ssn_common
+
+pub struct Frontmatter {
+    pub ok: bool,
+    pub fields: Map<str, str>,
+    pub list_fields: Map<str, Vec<str>>,
+    pub body: str,
+    pub errors: Vec<str>,
+}
+
+pub struct DevProfile {
+    pub quick_test: str,
+    pub full_test: str,
+    pub merge_gate: str,
+    pub high_risk: Vec<str>,
+    pub do_not_edit: Vec<str>,
+    pub file_limit: u64,
+}
+
+pub fn parse_frontmatter_strict(raw: str) -> Frontmatter {
+    let text = normalize_lf(raw)
+    let fields: Map<str, str> = Map.new()
+    let list_fields: Map<str, Vec<str>> = Map.new()
+    let errors: Vec<str> = []
+    if (!text.starts_with("---\n")) {
+        errors.push("Missing opening YAML frontmatter delimiter ---")
+        return Frontmatter { ok: false, fields, list_fields, body: text, errors }
+    }
+    let end_idx = match find_opt(text, "\n---\n", 4u64) {
+        .Some(i) => i,
+        .None => {
+            if (text.ends_with("\n---")) { text.len() - 4u64 } else {
+                errors.push("Missing closing YAML frontmatter delimiter ---")
+                return Frontmatter { ok: false, fields, list_fields, body: "", errors }
+            }
+        },
+    }
+    let block = text[4u64..end_idx]
+    let body_start = if (end_idx + 5u64 <= text.len()) { end_idx + 5u64 } else { text.len() }
+    let body = text[body_start..text.len()].clone()
+    let cur_list_key = ""
+    for line in block.lines() {
+        let trimmed = line.trim()
+        if (trimmed.len() == 0u64 || trimmed.starts_with("#")) { continue }
+        if (trimmed.starts_with("- ") && cur_list_key.len() > 0u64) {
+            let item = unquote_scalar(trimmed[2u64..trimmed.len()].trim())
+            let items = list_fields.get_cloned(cur_list_key) ?? []
+            items.push(item)
+            list_fields.insert(cur_list_key.clone(), move items)
+            continue
+        }
+        let colon = match find_opt(line, ":", 0u64) {
+            .Some(i) => i,
+            .None => {
+                errors.push("Invalid frontmatter line: ${trimmed}")
+                continue
+            },
+        }
+        let key = line[0u64..colon].trim()
+        let val_raw = line[(colon + 1u64)..line.len()].trim()
+        if (key.len() == 0u64) {
+            errors.push("Empty frontmatter key")
+            continue
+        }
+        if (fields.contains(key) || list_fields.contains(key)) {
+            errors.push("Duplicate frontmatter key: ${key}")
+            continue
+        }
+        if (val_raw.len() == 0u64) {
+            cur_list_key = key.clone()
+            list_fields.insert(key, [])
+        } else if (val_raw.starts_with("[") && val_raw.ends_with("]")) {
+            cur_list_key = ""
+            let items = parse_inline_list(val_raw)
+            list_fields.insert(key.clone(), move items)
+            fields.insert(key, val_raw)
+        } else {
+            cur_list_key = ""
+            fields.insert(key, unquote_scalar(val_raw))
+        }
+    }
+    Frontmatter { ok: errors.len() == 0u64, fields, list_fields, body, errors }
+}
+
+priv fn unquote_scalar(s: str) -> str {
+    let t = s.trim()
+    if (t.len() >= 2u64 && ((t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8) || (t.byte(0u64) == 39u8 && t.byte(t.len() - 1u64) == 39u8))) {
+        return t[1u64..(t.len() - 1u64)].clone()
+    }
+    t
+}
+
+priv fn parse_inline_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (raw.len() < 2u64) { return out }
+    let inner = raw[1u64..(raw.len() - 1u64)].trim()
+    if (inner.len() == 0u64) { return out }
+    for part in inner.split(",") {
+        let item = unquote_scalar(part)
+        if (item.len() > 0u64) { out.push(item) }
+    }
+    out
+}
+
+pub fn validate_json_no_duplicates(raw: str, label: str) -> Vec<str> {
+    let errors: Vec<str> = []
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        check_cursor_dups(c, label, mut errors)?
+    } catch {
+        e => errors.push("${label}: invalid JSON at byte ${e.at}")
+    }
+    errors
+}
+
+priv fn check_cursor_dups(c: std.json.Cursor, label: str, mut errors: Vec<str>) fails { std.json.Bad } {
+    match c.kind()? {
+        .Object => {
+            let seen: Set<str> = Set.new()
+            let cur = c
+            while (true) {
+                match cur.next_field()? {
+                    .Some(f) => {
+                        let key = match try std.text.from_utf8_slice(f.key_raw) {
+                            .Ok(k) => k,
+                            .Err(_) => {
+                                errors.push("${label}: non-UTF-8 JSON key")
+                                continue
+                            },
+                        }
+                        if (seen.contains(key)) {
+                            errors.push("${label}: duplicate JSON key \"${key}\"")
+                        } else {
+                            let _ = seen.insert(key.clone())
+                        }
+                        check_cursor_dups(f.value, label, mut errors)?
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .Array => {
+            let cur = c
+            while (true) {
+                match cur.next_elem()? {
+                    .Some(elem) => check_cursor_dups(elem, label, mut errors)?,
+                    .None => break,
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+pub fn load_dev_profile(root: str) -> DevProfile needs { std.sys.Fs } {
+    let quick_test = ""
+    let full_test = ""
+    let merge_gate = ""
+    let high_risk: Vec<str> = []
+    let do_not_edit: Vec<str> = []
+    let file_limit: u64 = 300u64
+    let agents_path = std.path.join(root, "AGENTS.md")
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(agents_path)
+    let raw = match raw_opt {
+        .Some(txt) => txt,
+        .None => return DevProfile { quick_test, full_test, merge_gate, high_risk, do_not_edit, file_limit },
+    }
+    let active = false
+    for line in normalize_lf(raw).lines() {
+        let t = line.trim()
+        if (t.starts_with("## ") && std.text.ascii_lower_str(t).contains("dev profile")) {
+            active = true
+            continue
+        }
+        if (active && t.starts_with("## ")) { break }
+        if (!active || !t.starts_with("- ")) { continue }
+        let body = t[2u64..t.len()].trim()
+        let colon = find_opt(body, ":", 0u64) ?? continue
+        let key = std.text.ascii_lower_str(body[0u64..colon].clone().replace("`", "").trim())
+        let val = body[(colon + 1u64)..body.len()].trim()
+        if (key == "quick-test") { quick_test = val.replace("`", "").trim() }
+        else if (key == "full-test") { full_test = val.replace("`", "").trim() }
+        else if (key == "merge-gate") { merge_gate = val.replace("`", "").trim() }
+        else if (key == "file-limit") {
+            let clean = val.replace("`", "").trim()
+            let parsed = parse_u64_prefix(clean) ?? 300u64
+            if (parsed > 0u64) { file_limit = parsed }
+        } else if (key == "high-risk") {
+            for part in val.split(",") {
+                let item = part.replace("`", "").trim()
+                if (item.len() > 0u64) { high_risk.push(item) }
+            }
+        } else if (key == "do-not-edit") {
+            for part in val.split(",") {
+                let item = part.replace("`", "").trim()
+                if (item.len() > 0u64) { do_not_edit.push(item) }
+            }
+        }
+    }
+    DevProfile { quick_test, full_test, merge_gate, high_risk, do_not_edit, file_limit }
+}
+
+pub fn glob_match(rel: str, pattern: str) -> bool {
+    let p = pattern.replace("\\", "/")
+    let r = rel.replace("\\", "/")
+    if (p == r) { return true }
+    if (p.ends_with("/**")) {
+        let pfx = p[0u64..(p.len() - 3u64)]
+        return r == pfx || r.starts_with("${pfx}/")
+    }
+    if (p.starts_with("**/")) {
+        let tail = p[3u64..p.len()]
+        return r == tail || r.ends_with("/${tail}") || (tail.starts_with("*.") && r.ends_with(tail[1u64..tail.len()]))
+    }
+    if (p.starts_with("*.")) {
+        return r.ends_with(p[1u64..p.len()])
+    }
+    false
+}
+
+pub fn matches_any_glob(rel: str, patterns: [str]) -> bool {
+    for pat in patterns {
+        if (glob_match(rel, pat)) { return true }
+    }
+    false
+}

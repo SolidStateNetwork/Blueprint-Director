@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// FFmpeg/ffprobe wrapper, scdet, volumedetect, signalstats, and storyboard grid planner.
+namespace ssn_director
+
+pub struct MediaProbe {
+    pub duration: f64,
+    pub width: u64,
+    pub height: u64,
+    pub video_codec: str,
+    pub has_audio: bool,
+    pub audio_codec: str,
+    pub audio_sample_rate: u64,
+    pub audio_channels: u64,
+    pub size_bytes: u64,
+}
+
+pub struct CutEvent {
+    pub time: f64,
+    pub score: f64,
+}
+
+pub struct AudioLevels {
+    pub n_samples: u64,
+    pub mean_db: f64,
+    pub max_db: f64,
+    pub is_silent: bool,
+    pub is_clipping: bool,
+}
+
+pub struct ColorStats {
+    pub yavg: f64,
+    pub satavg: f64,
+}
+
+pub struct StoryboardPlan {
+    pub cols: u64,
+    pub rows: u64,
+    pub total_cells: u64,
+    pub filler_count: u64,
+    pub tile_w: u64,
+    pub tile_h: u64,
+    pub filter_complex: str,
+}
+
+pub fn aspect_dims(aspect: str) -> (u64, u64) fails { std.Malformed } {
+    if (aspect == "9:16") { (1080u64, 1920u64) }
+    else if (aspect == "16:9") { (1920u64, 1080u64) }
+    else { fail std.Malformed { at: 0u64 } }
+}
+
+pub fn tile_dims(aspect: str) -> (u64, u64) {
+    if (aspect == "9:16") { (360u64, 640u64) } else { (640u64, 360u64) }
+}
+
+pub fn strip_tile_dims(aspect: str) -> (u64, u64) {
+    if (aspect == "9:16") { (270u64, 480u64) } else { (384u64, 216u64) }
+}
+
+pub fn detect_default_font() -> str needs { std.sys.Fs } {
+    let candidates = [
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+    ]
+    for c in candidates {
+        let ok = match try std.sys.Fs.exists(c) { .Ok(b) => b, .Err(_) => false }
+        if (ok) { return c.clone() }
+    }
+    ""
+}
+
+pub fn escape_drawtext_path(font_path: str) -> str {
+    font_path.replace("\\", "/").replace(":", "\\:")
+}
+
+pub fn run_proc(program: str, args: [str], cwd: str = "") -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.cwd = cwd.clone()
+    try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => move output,
+        _ => ?,
+    }
+}
+
+pub fn exit_ok(status: std.sys.Exit) -> bool {
+    status is .Code { code: 0u8 }
+}
+
+pub fn run_proc_ok(program: str, args: [str], cwd: str = "") -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = run_proc(program, args, cwd)?
+    if (!exit_ok(out.status)) {
+        let tail = if (out.stderr.len() > 500u64) { out.stderr[(out.stderr.len() - 500u64)..out.stderr.len()].clone() } else { out.stderr.clone() }
+        fail std.sys.io(std.sys.IoKind.Invalid, "Command ${program} failed (${std.text.show(out.status)}): ${tail}")
+    }
+    out
+}
+
+pub fn parse_scdet_output(stderr_text: str, min_time: f64 = 0.12) -> Vec<CutEvent> {
+    let cuts: Vec<CutEvent> = []
+    let key_s = "lavfi.scd.score:"
+    let key_t = "lavfi.scd.time:"
+    for line in stderr_text.lines() {
+        let si = ssn_common.find_opt(line, key_s, 0u64) ?? continue
+        let ti = ssn_common.find_opt(line, key_t, 0u64) ?? continue
+        let score = ssn_common.parse_num_prefix(line[(si + key_s.len())..line.len()]) ?? continue
+        let ts = ssn_common.parse_num_prefix(line[(ti + key_t.len())..line.len()]) ?? continue
+        if (ts < min_time) { continue }
+        if (cuts.len() > 0u64) {
+            let last = cuts[cuts.len() - 1u64]
+            let diff = if (ts > last.time) { ts - last.time } else { last.time - ts }
+            if (diff < 0.05) {
+                if (score > last.score) {
+                    cuts[cuts.len() - 1u64] = CutEvent { time: ts, score }
+                }
+                continue
+            }
+        }
+        cuts.push(CutEvent { time: ts, score })
+    }
+    cuts
+}
+
+pub fn parse_volumedetect_output(stderr_text: str) -> AudioLevels {
+    let n_samples: u64 = 0u64
+    let mean_db: f64 = -91.0
+    let max_db: f64 = -91.0
+    let has_mean = false
+    let has_max = false
+    for line in stderr_text.lines() {
+        match ssn_common.find_opt(line, "n_samples:", 0u64) {
+            .Some(ni) => { n_samples = ssn_common.parse_u64_prefix(line[(ni + 10u64)..line.len()]) ?? n_samples },
+            .None => {},
+        }
+        match ssn_common.find_opt(line, "mean_volume:", 0u64) {
+            .Some(mi) => {
+                match ssn_common.parse_num_prefix(line[(mi + 12u64)..line.len()]) {
+                    .Some(v) => { mean_db = v; has_mean = true },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        match ssn_common.find_opt(line, "max_volume:", 0u64) {
+            .Some(xi) => {
+                match ssn_common.parse_num_prefix(line[(xi + 11u64)..line.len()]) {
+                    .Some(v) => { max_db = v; has_max = true },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    if (n_samples == 0u64 || !has_mean || !has_max) {
+        return AudioLevels { n_samples, mean_db: -91.0, max_db: -91.0, is_silent: true, is_clipping: false }
+    }
+    AudioLevels {
+        n_samples,
+        mean_db,
+        max_db,
+        is_silent: mean_db <= -48.0,
+        is_clipping: max_db >= -0.1 && mean_db > -12.0,
+    }
+}
+
+pub fn parse_signalstats_output(stderr_text: str) -> ColorStats {
+    let yavg: f64 = 128.0
+    let satavg: f64 = 40.0
+    for line in stderr_text.lines() {
+        match ssn_common.find_opt(line, "lavfi.signalstats.YAVG=", 0u64) {
+            .Some(yi) => { yavg = ssn_common.parse_num_prefix(line[(yi + 23u64)..line.len()]) ?? yavg },
+            .None => {},
+        }
+        match ssn_common.find_opt(line, "lavfi.signalstats.SATAVG=", 0u64) {
+            .Some(si) => { satavg = ssn_common.parse_num_prefix(line[(si + 25u64)..line.len()]) ?? satavg },
+            .None => {},
+        }
+    }
+    ColorStats { yavg, satavg }
+}
+
+pub fn compute_color_match_eq(clip_y: f64, clip_s: f64, target_y: f64, target_s: f64) -> str {
+    let raw_b = ((target_y - clip_y) / 255.0) * 0.65
+    let delta_b = if (raw_b < -0.08) { -0.08 } else if (raw_b > 0.08) { 0.08 } else { raw_b }
+    let denom = if (clip_s < 8.0) { 8.0 } else { clip_s }
+    let raw_r = target_s / denom
+    let sat_ratio = if (raw_r < 0.88) { 0.88 } else if (raw_r > 1.12) { 1.12 } else { raw_r }
+    let abs_b = if (delta_b < 0.0) { -delta_b } else { delta_b }
+    let abs_r = if (sat_ratio < 1.0) { 1.0 - sat_ratio } else { sat_ratio - 1.0 }
+    if (abs_b < 0.008 && abs_r < 0.02) { return "" }
+    "eq=brightness=${ssn_common.fmt_fixed(delta_b, 3u64)}:saturation=${ssn_common.fmt_fixed(sat_ratio, 3u64)}"
+}
+
+pub fn build_storyboard_plan(count: u64, aspect: str, has_font: bool, font_path: str) -> StoryboardPlan fails { std.Malformed } {
+    if (count < 1u64) { fail std.Malformed { at: 0u64 } }
+    let (tile_w, tile_h) = tile_dims(aspect)
+    let max_cols: u64 = if (aspect == "9:16") { 4u64 } else { 3u64 }
+    let cols = if (count < max_cols) { count } else { max_cols }
+    let rows = (count + cols - 1u64) / cols
+    let total_cells = cols * rows
+    let filler_count = total_cells - count
+    let chains: Vec<str> = []
+    let labels: Vec<str> = []
+    for idx in 0..count {
+        let flt = "[${idx}:v]scale=${tile_w}:${tile_h}:force_original_aspect_ratio=decrease,pad=${tile_w}:${tile_h}:(ow-iw)/2:(oh-ih)/2:color=0x101010,setsar=1"
+        if (has_font) {
+            let lbl = "S${ssn_common.pad2(idx + 1u64)}"
+            flt.push(",drawtext=fontfile='${escape_drawtext_path(font_path)}':text='${lbl}':x=14:y=14:fontsize=26:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=8")
+        }
+        let out_tag = if (count == 1u64) { "[vout]" } else { "[v${idx}]" }
+        chains.push("${flt}${out_tag}")
+        labels.push("[v${idx}]")
+    }
+    if (count > 1u64) {
+        for f_idx in 0..filler_count {
+            let in_idx = count + f_idx
+            chains.push("[${in_idx}:v]setsar=1[v${in_idx}]")
+            labels.push("[v${in_idx}]")
+        }
+        let coords: Vec<str> = []
+        for i in 0..total_cells {
+            coords.push("${(i % cols) * tile_w}_${(i / cols) * tile_h}")
+        }
+        chains.push("${std.text.join(labels, "")}xstack=inputs=${total_cells}:layout=${std.text.join(coords, "|")}[vout]")
+    }
+    StoryboardPlan { cols, rows, total_cells, filler_count, tile_w, tile_h, filter_complex: std.text.join(chains, ";") }
+}
+
+pub fn probe_media(path: str) -> MediaProbe needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let args = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path.clone()]
+    let out = run_proc_ok("ffprobe", args)?
+    let bytes = std.bytes.of_str(out.stdout)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let duration: f64 = 0.0
+    let width: u64 = 0u64
+    let height: u64 = 0u64
+    let vcodec = ""
+    let has_audio = false
+    let acodec = ""
+    let asr: u64 = 0u64
+    let ach: u64 = 0u64
+    let size_bytes: u64 = 0u64
+    match root.get_field("format")? {
+        .Some(fmt) => {
+            match fmt.opt_str("duration")? { .Some(ds) => { duration = ssn_common.parse_num_prefix(ds) ?? duration }, .None => {} }
+            match fmt.opt_str("size")? { .Some(ss) => { size_bytes = ssn_common.parse_u64_prefix(ss) ?? size_bytes }, .None => {} }
+        },
+        .None => {}
+    }
+    match root.get_field("streams")? {
+        .Some(arr) => {
+            let cur = arr
+            while (true) {
+                match cur.next_elem()? {
+                    .Some(st) => {
+                        let ct = st.str_or("codec_type", "")?
+                        if (ct == "video" && width == 0u64) {
+                            width = st.u64_or("width", 0u64)?
+                            height = st.u64_or("height", 0u64)?
+                            vcodec = st.str_or("codec_name", "")?
+                            if (duration == 0.0) {
+                                match st.opt_str("duration")? { .Some(ds) => { duration = ssn_common.parse_num_prefix(ds) ?? 0.0 }, .None => {} }
+                            }
+                        } else if (ct == "audio" && !has_audio) {
+                            has_audio = true
+                            acodec = st.str_or("codec_name", "")?
+                            ach = st.u64_or("channels", 0u64)?
+                            match st.opt_str("sample_rate")? { .Some(sr) => { asr = ssn_common.parse_u64_prefix(sr) ?? 0u64 }, .None => {} }
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => {}
+    }
+    if (size_bytes == 0u64) { size_bytes = (std.sys.Fs.stat(path)?).len }
+    MediaProbe { duration, width, height, video_codec: vcodec, has_audio, audio_codec: acodec, audio_sample_rate: asr, audio_channels: ach, size_bytes }
+}

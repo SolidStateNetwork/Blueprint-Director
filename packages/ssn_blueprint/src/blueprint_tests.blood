@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Tests for ssn_blueprint Tarjan SCC, legacy bans, SHA pinning, and skill routing eval.
+namespace ssn_blueprint
+
+test "tarjan scc detects circular package dependencies" {
+    let names = ["a", "b", "c"]
+    let acyc = find_scc_cycles(names, [(0u64, 1u64), (1u64, 2u64)])
+    assert acyc.len() == 0u64
+    let cyc = find_scc_cycles(names, [(0u64, 1u64), (1u64, 2u64), (2u64, 0u64)])
+    assert cyc.len() == 1u64
+}
+
+test "legacy file ban and hex pin validators" {
+    assert is_legacy_forbidden_file("scripts/init_project.py")
+    assert is_legacy_forbidden_file("init-project.mjs")
+    assert is_legacy_forbidden_file("Cargo.toml")
+    assert is_legacy_forbidden_file("package.json")
+    assert !is_legacy_forbidden_file("packages/ssn_common/src/paths.blood")
+    assert !is_legacy_forbidden_file("scripts/bootstrap-blood.sh")
+    assert is_hex40("11d5960a326750d5838078e36cf38b85af677262")
+    assert !is_hex40("main")
+    assert is_hex64("48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6")
+    assert !is_hex64("deadbeef")
+}
+
+test "eval routing hits all 6 bundled skills with zero wrong loads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssn-bp-route")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let skills = [
+            ("ssn-director", "Direct coherent multi-shot story videos, storyboard, captions"),
+            ("ssn-dev", "Engineering workflow for architecture seam audit, TDD red-green-refactor, debugging"),
+            ("ssn-ship", "GitHub pull request shipping, merge checks, branch cleanup"),
+            ("ssn-security", "Security audit, supply-chain lockfile, SHA pinning"),
+            ("ssn-canvas", "Offline loopback annotation canvas and SVG diagram renderer"),
+            ("ssn-docs", "GitHub README documentation authoring and synchronize"),
+        ]
+        for pair in skills {
+            let (nm, desc) = pair
+            let p = std.path.join(tmp.path(), ".agents/skills/${nm}/SKILL.md")
+            ssn_common.atomic_write_text(p, "---\nname: ${nm}\ndescription: ${desc}\n---\n# ${nm}\n")?
+        }
+        let (ok, json) = cmd_eval_routing(tmp.path())
+        assert ok
+        assert json.contains("\"wrongLoads\":0") && json.contains("\"top1\":1.000")
+    }
+}
+
+test "init and clean lifecycle writes receipts and removes managed projections" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssn-bp-init")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        ssn_common.atomic_write_text(std.path.join(tmp.path(), ".agents/agents/ssn-explorer.md"), "---\nname: ssn-explorer\ndescription: Fast explorer\n---\nBody\n")?
+        ssn_common.atomic_write_text(std.path.join(tmp.path(), ".agents/stacks/blood.md"), "---\ndescription: Blood rules\n---\nRule body\n")?
+        ssn_common.atomic_write_text(std.path.join(tmp.path(), ".agents/skills/ssn-ship/SKILL.md"), "---\nname: ssn-ship\ninvocation: user\ndescription: Ship PRs\n---\n# Ship\n")?
+        let (ok, _) = cmd_init(tmp.path(), "developer", "auto", "all", false)?
+        assert ok
+        assert exists_bool(std.path.join(tmp.path(), ".claude/agents/ssn-explorer.md"))
+        assert exists_bool(std.path.join(tmp.path(), ".claude/settings.json"))
+        assert !exists_bool(std.path.join(tmp.path(), ".opencode/plugins/ssn-hooks.mjs"))
+        let mirrored = read_text_opt(std.path.join(tmp.path(), ".claude/skills/ssn-ship/SKILL.md")) ?? ""
+        assert mirrored.contains("disable-model-invocation: true")
+        let (cok, _) = cmd_clean(tmp.path(), false)?
+        assert cok
+        assert !exists_bool(std.path.join(tmp.path(), ".claude/agents/ssn-explorer.md"))
+        assert !exists_bool(std.path.join(tmp.path(), ".agents/install-state.json"))
+    }
+}

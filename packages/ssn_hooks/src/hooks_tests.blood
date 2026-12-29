@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Unit tests for ssn_hooks pre-tool, shell guard, RoE guard, and harness formatting.
+namespace ssn_hooks
+
+priv fn test_rt(profile: str, mode: str, role: str) -> HookRuntime {
+    HookRuntime { harness: "antigravity", event_name: "", profile: profile.clone(), mode: mode.clone(), role: role.clone(), disabled_hooks: Set.new() }
+}
+
+test "shell guard blocks destructive git and rm" {
+    provide { std.sys.Host } {
+        assert inspect_shell_command("git status", "/tmp/ws", 0u64) is .None
+        assert inspect_shell_command("git commit -m 'ok'", "/tmp/ws", 0u64) is .None
+        assert inspect_shell_command("git commit --no-verify -m 'x'", "/tmp/ws", 0u64) is .Some
+        assert inspect_shell_command("git commit -am 'x' -n", "/tmp/ws", 0u64) is .Some
+        assert inspect_shell_command("git -c core.hooksPath=/dev/null commit -m x", "/tmp/ws", 0u64) is .Some
+        assert inspect_shell_command("git push --force origin main", "/tmp/ws", 0u64) is .Some
+        assert inspect_shell_command("git reset --hard HEAD~1", "/tmp/ws", 0u64) is .Some
+        assert inspect_shell_command("git clean -fd", "/tmp/ws", 0u64) is .Some
+        assert inspect_shell_command("git clean -nd", "/tmp/ws", 0u64) is .None
+        assert inspect_shell_command("rm -rf /", "/tmp/ws", 0u64) is .Some
+        assert inspect_shell_command("bash -c 'git reset --hard'", "/tmp/ws", 0u64) is .Some
+    }
+}
+
+test "pre tool protects blood-lint.json and research mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssn-hooks-cfg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lint_cfg = std.path.join(tmp.path(), "blood-lint.json")
+        ssn_common.atomic_write_text(lint_cfg, "{\"lexicon\":true}\n")?
+        let ev_lint = HookEvent { harness: "antigravity", tool_name: "write_to_file", kind: "write", command: "", target_paths: ["blood-lint.json"], cwd: tmp.path(), event_name: "", stop_loop_active: false }
+        let d1 = evaluate_pre_tool(ev_lint, test_rt("standard", "dev", "developer"), tmp.path())
+        assert d1.decision == "deny"
+        assert d1.hook_id == "pre:config-protection"
+
+        let ev_ok = HookEvent { harness: "antigravity", tool_name: "write_to_file", kind: "write", command: "", target_paths: ["notes.md"], cwd: tmp.path(), event_name: "", stop_loop_active: false }
+        let d2 = evaluate_pre_tool(ev_ok, test_rt("standard", "dev", "developer"), tmp.path())
+        assert d2.decision == "allow"
+        let d3 = evaluate_pre_tool(ev_ok, test_rt("standard", "research", "developer"), tmp.path())
+        assert d3.decision == "deny"
+        assert d3.hook_id == "pre:research-readonly"
+    }
+}
+
+test "normalize and format both harnesses" {
+    provide { std.sys.Host } {
+        let agy_raw = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git reset --hard\",\"Cwd\":\".\"}}}"
+        let agy_ev = normalize_hook_input(agy_raw, "antigravity")?
+        assert agy_ev.kind == "shell"
+        assert agy_ev.command == "git reset --hard"
+        let (so, se, code) = format_pre_tool_response(deny("pre:shell-guard", "blocked"), "antigravity")
+        assert code == 0u8
+        assert se.len() == 0u64
+        assert so.contains("\"decision\":\"deny\"")
+
+        let (c_so, c_se, c_code) = format_pre_tool_response(deny("pre:shell-guard", "blocked"), "claude")
+        assert c_code == 2u8
+        assert c_so.len() == 0u64
+        assert c_se.contains("[SSN Hook]")
+    }
+}
+
+test "roe guard locks contract and checks hosts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssn-hooks-roe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let roe_path = std.path.join(tmp.path(), ".ai/06-roe-scope.md")
+        let roe = "---\nengagement_id: eng-01\nallowed_hosts:\n  - staging.example.test\n---\n# Scope\n"
+        ssn_common.atomic_write_text(roe_path, roe)?
+        let edit_ev = HookEvent { harness: "antigravity", tool_name: "replace_file_content", kind: "edit", command: "", target_paths: [".ai/06-roe-scope.md"], cwd: tmp.path(), event_name: "", stop_loop_active: false }
+        assert evaluate_pre_tool(edit_ev, test_rt("standard", "dev", "pentest"), tmp.path()).decision == "deny"
+
+        let ok_curl = HookEvent { harness: "antigravity", tool_name: "run_command", kind: "shell", command: "curl https://staging.example.test/health", target_paths: [], cwd: tmp.path(), event_name: "", stop_loop_active: false }
+        assert evaluate_pre_tool(ok_curl, test_rt("standard", "dev", "pentest"), tmp.path()).decision == "allow"
+
+        let bad_curl = HookEvent { harness: "antigravity", tool_name: "run_command", kind: "shell", command: "curl https://evil.example.org/", target_paths: [], cwd: tmp.path(), event_name: "", stop_loop_active: false }
+        assert evaluate_pre_tool(bad_curl, test_rt("standard", "dev", "pentest"), tmp.path()).decision == "deny"
+
+        let comp_curl = HookEvent { harness: "antigravity", tool_name: "run_command", kind: "shell", command: "curl https://staging.example.test/ && whoami", target_paths: [], cwd: tmp.path(), event_name: "", stop_loop_active: false }
+        assert evaluate_pre_tool(comp_curl, test_rt("standard", "dev", "pentest"), tmp.path()).decision == "deny"
+    }
+}

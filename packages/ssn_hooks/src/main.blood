@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Native Blood CLI binary for ssn-hooks (pre-tool, lifecycle, session-start, stop).
+namespace ssn_hooks
+
+priv fn read_stdin_bounded(max_bytes: u64) -> (str, bool) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let truncated = false
+    while (true) {
+        let n = match try std.sys.Stdio.read_in(mut buf) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        if (n == 0u64) { break }
+        if (buf.len() > max_bytes) {
+            truncated = true
+            break
+        }
+    }
+    let text_opt: Option<str> = try buf.to_str()
+    (text_opt ?? "", truncated)
+}
+
+priv fn emit_response(stdout: str, stderr: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    if (stderr.len() > 0u64) { std.sys.Stdio.eprintln(stderr) }
+    if (stdout.len() > 0u64) {
+        let _ = match try std.sys.Stdio.write_out(std.bytes.of_str("${stdout}\n").view_of()) {
+            .Ok(_) => (),
+            .Err(_) => return 1u8,
+        }
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = if (args.len() > 0u64) { args[0u64] } else { "pre-tool" }
+        let rt = resolve_runtime(args.view_of())
+        if (mode == "--help" || mode == "-h") {
+            return emit_response("Usage: ssn-hooks <pre-tool|lifecycle|session-start|stop> [--harness=antigravity|claude] [--event=SessionStart|Stop]", "", 0u8)
+        }
+        if (mode == "pre-tool") {
+            if (rt.profile == "off") {
+                let (so, se, ec) = format_pre_tool_response(allow(), rt.harness)
+                return emit_response(so, se, ec)
+            }
+            let (raw, trunc) = read_stdin_bounded(MAX_HOOK_STDIN_BYTES)
+            if (trunc) {
+                let (so, se, ec) = format_pre_tool_response(deny("pre:stdin", "Hook stdin truncated; failing closed."), rt.harness)
+                return emit_response(so, se, ec)
+            }
+            let ev_opt: Option<HookEvent> = try normalize_hook_input(raw, rt.harness)
+            let ev = match ev_opt {
+                .Some(e) => e,
+                .None => {
+                    let (so, se, ec) = format_pre_tool_response(deny("pre:stdin", "Malformed PreToolUse JSON input; failing closed."), rt.harness)
+                    return emit_response(so, se, ec)
+                },
+            }
+            let dec = evaluate_pre_tool(ev, rt, ev.cwd)
+            let (so, se, ec) = format_pre_tool_response(dec, rt.harness)
+            return emit_response(so, se, ec)
+        }
+        let (raw, _trunc) = read_stdin_bounded(MAX_HOOK_STDIN_BYTES)
+        let ev_opt: Option<HookEvent> = try normalize_hook_input(raw, rt.harness)
+        let ev = match ev_opt {
+            .Some(e) => e,
+            .None => HookEvent { harness: rt.harness.clone(), tool_name: "", kind: "other", command: "", target_paths: [], cwd: resolve_ws_root(""), event_name: "", stop_loop_active: false },
+        }
+        let event_name = if (mode == "session-start") { "SessionStart" }
+            else if (mode == "stop") { "Stop" }
+            else if (rt.event_name.len() > 0u64) { rt.event_name.clone() }
+            else if (ev.event_name.len() > 0u64) { ev.event_name.clone() }
+            else { "SessionStart" }
+        if (rt.profile == "off") {
+            let (so, se, ec) = format_lifecycle_response(event_name, "", false, "", rt.harness)
+            return emit_response(so, se, ec)
+        }
+        if (event_name == "Stop") {
+            let (cont, reason) = handle_stop(ev, rt, ev.cwd)
+            let (so, se, ec) = format_lifecycle_response("Stop", "", cont, reason, rt.harness)
+            return emit_response(so, se, ec)
+        }
+        let ctx = handle_session_start(ev.cwd, 2000u64)
+        let (so, se, ec) = format_lifecycle_response("SessionStart", ctx, false, "", rt.harness)
+        emit_response(so, se, ec)
+    }
+}

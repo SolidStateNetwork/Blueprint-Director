@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Shared repository walker, process runner, CLI flag helpers, and role contract checks.
+namespace ssn_blueprint
+
+pub struct WalkResult {
+    pub files: Vec<str>,
+    pub symlinks: Vec<str>,
+}
+
+pub fn flag_val(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        if (args[i] == name && i + 1u64 < args.len()) { return args[i + 1u64].clone() }
+        if (args[i].starts_with("${name}=")) { return args[i][(name.len() + 1u64)..args[i].len()].clone() }
+        i = i + 1u64
+    }
+    fallback.clone()
+}
+
+pub fn has_flag(args: [str], name: str) -> bool {
+    for a in args { if (a == name) { return true } }
+    false
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood-bin" || name == ".blood-cache" || name == "workspace" || name == ".local"
+}
+
+pub fn walk_repo_files(root: str) -> WalkResult needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let symlinks: Vec<str> = []
+    walk_dir_rec(root, "", mut files, mut symlinks)
+    files.sort_by { a, b => if (a < b) { std.Ordering.Less } else if (a > b) { std.Ordering.Greater } else { std.Ordering.Equal } }
+    WalkResult { files, symlinks }
+}
+
+priv fn walk_dir_rec(root: str, rel: str, mut files: Vec<str>, mut symlinks: Vec<str>) needs { std.sys.Fs } {
+    let full = if (rel.len() == 0u64) { root.clone() } else { std.path.join(root, rel) }
+    let entries = match try std.sys.Fs.list(full) { .Ok(es) => es, .Err(_) => return }
+    for e in entries {
+        let child_rel = if (rel.len() == 0u64) { e.name.clone() } else { "${rel}/${e.name}" }
+        let child_full = std.path.join(root, child_rel)
+        let st = match try std.sys.Fs.lstat(child_full) { .Ok(s) => s, .Err(_) => continue }
+        if (st.kind is .Symlink) {
+            symlinks.push(child_rel)
+            continue
+        }
+        if (st.kind is .Dir) {
+            if (should_skip_dir(e.name)) { continue }
+            walk_dir_rec(root, child_rel, mut files, mut symlinks)
+        } else if (st.kind is .File) {
+            files.push(child_rel)
+        }
+    }
+}
+
+pub fn run_proc_capture(program: str, args: [str], cwd: str) -> (bool, str, str) needs { std.sys.Process } {
+    let owned: Vec<str> = []
+    for a in args { owned.push(a.clone()) }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: move owned,
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 20_000_000_000u64,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(o) => (o.status is .Code { code: 0u8 }, o.stdout, o.stderr),
+        .None => (false, "", "failed to execute ${program}"),
+    }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let outer: Option<str> = try std.sys.Fs.read_text(path)
+    outer
+}
+
+pub fn exists_bool(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) { .Ok(b) => b, .Err(_) => false }
+}
+
+pub fn sha256_text(text: str) -> str {
+    ssn_common.sha256_hex(std.bytes.of_str(text).view_of())
+}
+
+pub fn is_hex64(s: str) -> bool {
+    if (s.len() != 64u64) { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if (!ssn_common.is_ascii_digit(b) && !(b >= 65u8 && b <= 70u8) && !(b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+pub fn is_hex40(s: str) -> bool {
+    if (s.len() != 40u64) { return false }
+    for i in 0..40u64 {
+        let b = s.byte(i)
+        if (!ssn_common.is_ascii_digit(b) && !(b >= 65u8 && b <= 70u8) && !(b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+pub fn validate_role_file(rel: str, raw: str, is_pentest: bool) -> Vec<str> {
+    let errs: Vec<str> = []
+    let fm = ssn_common.parse_frontmatter_strict(raw)
+    if (!fm.ok) {
+        for e in fm.errors { errs.push("${rel}: ${e}") }
+        return errs
+    }
+    if (is_pentest) {
+        if ((fm.fields.get_cloned("engagement_id") ?? "").trim().len() == 0u64) { errs.push("${rel}: missing engagement_id") }
+        if ((fm.fields.get_cloned("not_before_utc") ?? "").trim().len() == 0u64) { errs.push("${rel}: missing not_before_utc") }
+        if ((fm.fields.get_cloned("not_after_utc") ?? "").trim().len() == 0u64) { errs.push("${rel}: missing not_after_utc") }
+    }
+    errs
+}
+
+pub fn is_legacy_forbidden_file(rel: str) -> bool {
+    let ext = ssn_common.ext_lower(rel)
+    if (ext == ".py" || ext == ".pyc" || ext == ".rs" || ext == ".mjs" || ext == ".js" || ext == ".cjs" || ext == ".ts" || ext == ".tsx" || ext == ".jsx") { return true }
+    let base = std.text.ascii_lower_str(ssn_common.basename(rel))
+    base == "cargo.toml" || base == "cargo.lock" || base == "pyproject.toml" || base == "requirements.txt" || base == "package.json" || base == "package-lock.json"
+}
+
+pub fn json_str_list(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for it in items { parts.push(std.json.encode<str>(it)) }
+    "[${std.text.join(parts, ",")}]"
+}

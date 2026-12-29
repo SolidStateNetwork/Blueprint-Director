@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Native Blood CLI entrypoint for ssn-memory-mcp (stdio JSON-RPC 2.0 + --session-context).
+namespace ssn_memory_mcp
+
+priv fn flag_val(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        if (args[i] == name && i + 1u64 < args.len()) { return args[i + 1u64].clone() }
+        if (args[i].starts_with("${name}=")) { return args[i][(name.len() + 1u64)..args[i].len()].clone() }
+        i = i + 1u64
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: [str], name: str) -> bool {
+    for a in args { if (a == name) { return true } }
+    false
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    if (s.len() == 0u64) { return }
+    let _ = match try std.sys.Stdio.write_out(std.bytes.of_str("${s}\n").view_of()) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h")) {
+            write_line("Usage: ssn-memory-mcp [--session-context --root <dir> --max-chars <n>]")
+            return 0u8
+        }
+        let root_env = std.sys.Env.var("SSN_MEMORY_ROOT") ?? "."
+        let target = flag_val(args.view_of(), "--root", root_env)
+        let harness = std.sys.Env.var("SSN_MEMORY_HARNESS") ?? "ssn"
+        if (has_flag(args.view_of(), "--session-context")) {
+            let max_raw = flag_val(args.view_of(), "--max-chars", "2000")
+            let max_chars = ssn_common.parse_u64_prefix(max_raw) ?? 2000u64
+            let ctx = dump_session_context(target, max_chars)
+            write_line(ctx)
+            return 0u8
+        }
+        let pending = std.bytes.Bytes.new()
+        let initialized = false
+        while (true) {
+            let n = match try std.sys.Stdio.read_in(mut pending) {
+                .Ok(c) => c,
+                .Err(_) => break,
+            }
+            if (n == 0u64) { break }
+            let buf_str_opt: Option<str> = try pending.to_str()
+            let cur_s = buf_str_opt ?? ""
+            let pos: u64 = 0u64
+            let processed: u64 = 0u64
+            while (pos < cur_s.len()) {
+                let nl = match ssn_common.find_opt(cur_s, "\n", pos) {
+                    .Some(i) => i,
+                    .None => break,
+                }
+                let line = cur_s[pos..nl].clone().replace("\r", "").trim()
+                if (line.len() > 0u64) {
+                    let (resp, next_init) = handle_rpc_line(target, harness, line, initialized)
+                    initialized = next_init
+                    write_line(resp)
+                }
+                pos = nl + 1u64
+                processed = pos
+            }
+            if (processed > 0u64) {
+                let rest = cur_s[processed..cur_s.len()].clone()
+                pending.clear()
+                if (rest.len() > 0u64) { pending.push_str(rest) }
+            }
+        }
+        let rem_opt: Option<str> = try pending.to_str()
+        let rem = (rem_opt ?? "").replace("\r", "").trim()
+        if (rem.len() > 0u64) {
+            let (resp, _) = handle_rpc_line(target, harness, rem, initialized)
+            write_line(resp)
+        }
+        0u8
+    }
+}

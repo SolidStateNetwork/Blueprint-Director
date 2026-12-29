@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Blood-native BM25F tokenizer and weighted field scorer for ssn-memory-mcp.
+namespace ssn_memory_mcp
+
+pub struct DocFields {
+    pub id: str,
+    pub title: str,
+    pub body: str,
+    pub tags: str,
+}
+
+pub fn tokenize_terms(text: str, max_terms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    let low = std.text.ascii_lower_str(text)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (ssn_common.is_lower_alnum(b) || b == 95u8 || b >= 128u8) {
+            buf.push_byte(b)
+        } else if (buf.len() > 0u64) {
+            let s_opt: Option<str> = try buf.to_str()
+            let tok = s_opt ?? ""
+            if (tok.len() > 0u64) {
+                out.push(tok)
+                if (max_terms > 0u64 && out.len() >= max_terms) {
+                    buf.clear()
+                    return out
+                }
+            }
+            buf.clear()
+        }
+    }
+    if (buf.len() > 0u64) {
+        let s_opt: Option<str> = try buf.to_str()
+        let tok = s_opt ?? ""
+        if (tok.len() > 0u64) { out.push(tok) }
+    }
+    out
+}
+
+priv fn count_prefix_hits(tokens: [str], term: str) -> u64 {
+    let hits: u64 = 0u64
+    for tok in tokens {
+        if (tok == term || tok.starts_with(term)) { hits = hits + 1u64 }
+    }
+    hits
+}
+
+priv fn has_term(tokens: [str], term: str) -> bool {
+    for tok in tokens {
+        if (tok == term || tok.starts_with(term)) { return true }
+    }
+    false
+}
+
+/// Computes BM25F scores (title weight 8.0, tags weight 4.0, body weight 1.0) over active memories.
+pub fn score_bm25f(docs: [DocFields], query: str) -> Vec<f64> {
+    let n = docs.len()
+    let scores: Vec<f64> = Vec.filled(n, 0.0)
+    if (n == 0u64) { return scores }
+    let q_terms = tokenize_terms(query, 16u64)
+    if (q_terms.len() == 0u64) { return scores }
+
+    let title_toks: Vec<Vec<str>> = []
+    let tags_toks: Vec<Vec<str>> = []
+    let body_toks: Vec<Vec<str>> = []
+    let doc_lens: Vec<f64> = []
+    let sum_len = 0.0
+    for d in docs {
+        let tt = tokenize_terms(d.title, 0u64)
+        let gt = tokenize_terms(d.tags, 0u64)
+        let bt = tokenize_terms(d.body, 0u64)
+        let wlen = tt.len().to_f64() * 8.0 + gt.len().to_f64() * 4.0 + bt.len().to_f64()
+        let eff_len = if (wlen < 1.0) { 1.0 } else { wlen }
+        doc_lens.push(eff_len)
+        sum_len = sum_len + eff_len
+        title_toks.push(move tt)
+        tags_toks.push(move gt)
+        body_toks.push(move bt)
+    }
+    let avgdl = sum_len / n.to_f64()
+    let k1 = 1.2
+    let b = 0.75
+
+    for term in q_terms {
+        let df: u64 = 0u64
+        for i in 0..n {
+            if (has_term(title_toks[i].view_of(), term) || has_term(tags_toks[i].view_of(), term) || has_term(body_toks[i].view_of(), term)) {
+                df = df + 1u64
+            }
+        }
+        if (df == 0u64) { continue }
+        let idf = std.f64.ln(((n.to_f64() - df.to_f64() + 0.5) / (df.to_f64() + 0.5)) + 1.0)
+        for i in 0..n {
+            let tf_w = count_prefix_hits(title_toks[i].view_of(), term).to_f64() * 8.0
+                + count_prefix_hits(tags_toks[i].view_of(), term).to_f64() * 4.0
+                + count_prefix_hits(body_toks[i].view_of(), term).to_f64()
+            if (tf_w > 0.0) {
+                let norm = k1 * (1.0 - b + b * (doc_lens[i] / avgdl))
+                let add = idf * ((tf_w * (k1 + 1.0)) / (tf_w + norm))
+                scores[i] = scores[i] + add
+            }
+        }
+    }
+    scores
+}

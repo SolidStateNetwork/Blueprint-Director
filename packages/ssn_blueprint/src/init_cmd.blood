@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Project initializer, clean, repair, skill mirroring, and SHA-256 install-state receipts.
+namespace ssn_blueprint
+
+pub const INSTALL_STATE_REL: str = ".agents/install-state.json"
+pub const INSTALL_STATE_SCHEMA: str = "ssn.install-state.v1"
+
+@derive(std.Json, Eq, Show)
+pub struct ReceiptFile {
+    pub path: str,
+    pub sha256: str,
+    pub ownership: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstallState {
+    pub schema_version: str,
+    pub harnesses: Vec<str>,
+    pub stacks: Vec<str>,
+    pub roles: Vec<str>,
+    pub files: Vec<ReceiptFile>,
+}
+
+priv fn project_claude_skill_md(raw: str) -> str {
+    let fm = ssn_common.parse_frontmatter_strict(raw)
+    if (!fm.ok) { return raw.clone() }
+    let inv = std.text.ascii_lower_str((fm.fields.get_cloned("invocation") ?? "model").trim())
+    if (inv != "user") { return raw.clone() }
+    let norm = ssn_common.normalize_lf(raw)
+    let end_idx = ssn_common.find_opt(norm, "\n---\n", 4u64) ?? return raw.clone()
+    let head = norm[4u64..end_idx]
+    let kept: Vec<str> = []
+    for line in head.lines() {
+        let t = line.trim()
+        if (t.starts_with("invocation:") || t.starts_with("disable-model-invocation:")) { continue }
+        kept.push(line.clone())
+    }
+    kept.push("disable-model-invocation: true")
+    "---\n${std.text.join(kept, "\n")}\n---\n${norm[(end_idx + 5u64)..norm.len()].clone()}"
+}
+
+priv fn write_managed(root: str, rel: str, content: str, mut files: Vec<ReceiptFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let norm = rel.replace("\\", "/")
+    let full = std.path.join(root, norm)
+    ssn_common.assert_no_symlink(full)?
+    let lf = ssn_common.normalize_lf(content)
+    ssn_common.atomic_write_text(full, lf)?
+    files.push(ReceiptFile { path: norm, sha256: sha256_text(lf), ownership: "managed" })
+}
+
+priv fn write_claude_settings(root: str, mut files: Vec<ReceiptFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg = "{\n  \"hooks\": {\n    \"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \".blood-bin/ssn-hooks lifecycle --event=SessionStart --harness=claude\"}]}],\n    \"PreToolUse\": [{\"matcher\": \"Bash|Write|Edit|MultiEdit\", \"hooks\": [{\"type\": \"command\", \"command\": \".blood-bin/ssn-hooks pre-tool --harness=claude\"}]}],\n    \"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \".blood-bin/ssn-hooks lifecycle --event=Stop --harness=claude\"}]}]\n  }\n}\n"
+    write_managed(root, ".claude/settings.json", cfg, mut files)?
+}
+
+priv fn mirror_claude_skills(root: str, mut files: Vec<ReceiptFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_root = std.path.join(std.path.join(root, ".agents"), "skills")
+    let entries = match try std.sys.Fs.list(src_root) { .Ok(es) => es, .Err(_) => return }
+    for e in entries {
+        if (!(e.kind is .Dir) || e.name.starts_with(".")) { continue }
+        let sdir = std.path.join(src_root, e.name)
+        let inner = match try std.sys.Fs.list(sdir) { .Ok(es) => es, .Err(_) => continue }
+        for f in inner {
+            if (!(f.kind is .File)) { continue }
+            let src_p = std.path.join(sdir, f.name)
+            let raw = read_text_opt(src_p) ?? continue
+            let out_txt = if (f.name == "SKILL.md") { project_claude_skill_md(raw) } else { raw }
+            write_managed(root, ".claude/skills/${e.name}/${f.name}", out_txt, mut files)?
+        }
+    }
+}
+
+priv fn apply_role_contracts(root: str, roles: [str], force: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let applied: Vec<str> = []
+    for role in roles {
+        let (tpl_rel, dst_rel, create_only) = if (role == "architect") {
+            (".agents/roles/architect.md", ".ai/06-domain-glossary.md", false)
+        } else if (role == "founder") {
+            (".agents/roles/founder.md", ".ai/06-venture-thesis.md", false)
+        } else if (role == "pentest") {
+            (".agents/roles/pentest.md", ".ai/06-roe-scope.md", true)
+        } else { continue }
+        let tpl = read_text_opt(std.path.join(root, tpl_rel)) ?? continue
+        let dst = std.path.join(root, dst_rel)
+        if (exists_bool(dst) && (!force || create_only)) { continue }
+        ssn_common.atomic_write_text(dst, tpl)?
+        applied.push(dst_rel)
+    }
+    applied
+}
+
+priv fn install_git_hook(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hooks_dir = std.path.join(std.path.join(root, ".git"), "hooks")
+    if (!exists_bool(std.path.join(root, ".git"))) { return }
+    ssn_common.ensure_dir_all(hooks_dir)?
+    let pc = std.path.join(hooks_dir, "pre-commit")
+    let line = ".blood-bin/ssn-blueprint verify"
+    if (exists_bool(pc)) {
+        let prev = read_text_opt(pc) ?? ""
+        if (prev.contains(line)) { return }
+        ssn_common.atomic_write_text(pc, "${prev.trim_end()}\n${line}\n")?
+    } else {
+        ssn_common.atomic_write_text(pc, "#!/bin/sh\nset -eu\n${line}\n")?
+    }
+}
+
+priv fn active_list(csv: str, all: [str]) -> Vec<str> {
+    let t = std.text.ascii_lower_str(csv.trim())
+    if (t.len() == 0u64 || t == "all" || t == "*") {
+        let out: Vec<str> = []
+        for x in all { out.push(x.clone()) }
+        return out
+    }
+    let out: Vec<str> = []
+    for part in t.split(",") {
+        let p = part.trim()
+        if (p == "auto" || p == "blood") { out.push("blood") }
+        else if (p == "none") { return [] }
+        else if (p.len() > 0u64) { out.push(p) }
+    }
+    out
+}
+
+pub fn cmd_init(root: str, role_csv: str, stack_csv: str, harness_csv: str, force: bool) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ws = std.path.join(root, "workspace")
+    ssn_common.ensure_dir_all(std.path.join(ws, "inbox"))?
+    ssn_common.ensure_dir_all(std.path.join(ws, "media"))?
+    ssn_common.ensure_dir_all(std.path.join(ws, "out"))?
+    let env_p = std.path.join(root, ".env")
+    let env_ex = std.path.join(root, ".env.example")
+    if (!exists_bool(env_p) && exists_bool(env_ex)) {
+        let txt = read_text_opt(env_ex) ?? ""
+        ssn_common.atomic_write_text(env_p, txt)?
+    }
+    let all_h = ["claude", "codex", "opencode", "antigravity", "cursor", "copilot"]
+    let harnesses = active_list(harness_csv, all_h)
+    let stacks: Vec<str> = if (stack_csv == "none") { [] } else if (exists_bool(std.path.join(root, ".agents/stacks/blood.md"))) { ["blood"] } else { [] }
+    let roles: Vec<str> = if (role_csv.trim() == "all") { ["developer", "architect", "founder", "pentest"] } else { active_list(role_csv, ["developer"]) }
+    let applied_roles = apply_role_contracts(root, roles.view_of(), force)?
+
+    let files: Vec<ReceiptFile> = []
+    let agents_dir = std.path.join(std.path.join(root, ".agents"), "agents")
+    let a_entries = match try std.sys.Fs.list(agents_dir) { .Ok(es) => es, .Err(_) => [] }
+    let a_names: Vec<str> = []
+    let codex_cfg: Vec<str> = ["[features]", "multi_agent = true", "", "[agents]", "max_threads = 6", "max_depth = 1"]
+    for e in a_entries {
+        if (!e.name.starts_with("ssn-") || !e.name.ends_with(".md")) { continue }
+        let raw = read_text_opt(std.path.join(agents_dir, e.name)) ?? continue
+        let fm = ssn_common.parse_frontmatter_strict(raw)
+        if (!fm.ok) { continue }
+        let name = fm.fields.get_cloned("name") ?? e.name[0u64..(e.name.len() - 3u64)].clone()
+        let desc = fm.fields.get_cloned("description") ?? ""
+        let body = fm.body.trim()
+        a_names.push(name.clone())
+        for h in harnesses {
+            if (h == "claude") {
+                write_managed(root, ".claude/agents/${name}.md", "---\nname: ${name}\ndescription: ${std.json.encode<str>(desc)}\n---\n\n${body}\n", mut files)?
+            } else if (h == "codex") {
+                write_managed(root, ".codex/agents/${name}.toml", "sandbox_mode = \"read-only\"\n\ndeveloper_instructions = \"\"\"\n${body.replace("\\", "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")}\n\"\"\"\n", mut files)?
+                codex_cfg.push("")
+                codex_cfg.push("[agents.${name.replace("-", "_")}]")
+                codex_cfg.push("description = ${std.json.encode<str>(desc)}")
+                codex_cfg.push("config_file = ${std.json.encode<str>("agents/${name}.toml")}")
+            } else if (h == "opencode") {
+                write_managed(root, ".opencode/agents/${name}.md", "---\ndescription: ${std.json.encode<str>(desc)}\nmode: subagent\n---\n\n${body}\n", mut files)?
+            } else if (h == "cursor") {
+                write_managed(root, ".cursor/agents/${name}.md", "---\nname: ${name}\ndescription: ${std.json.encode<str>(desc)}\n---\n\n${body}\n", mut files)?
+            } else if (h == "copilot") {
+                write_managed(root, ".github/agents/${name}.md", "---\nname: ${name}\ndescription: ${std.json.encode<str>(desc)}\n---\n\n${body}\n", mut files)?
+            }
+        }
+    }
+    let has_codex = false
+    let has_claude = false
+    for h in harnesses { if (h == "codex") { has_codex = true }; if (h == "claude") { has_claude = true } }
+    if (has_codex && a_names.len() > 0u64) {
+        write_managed(root, ".codex/config.toml", "${std.text.join(codex_cfg, "\n")}\n", mut files)?
+    }
+    for st_name in stacks {
+        let sraw = read_text_opt(std.path.join(root, ".agents/stacks/${st_name}.md")) ?? continue
+        let sfm = ssn_common.parse_frontmatter_strict(sraw)
+        if (!sfm.ok) { continue }
+        let sbody = sfm.body.trim()
+        let sdesc = sfm.fields.get_cloned("description") ?? ""
+        for h in harnesses {
+            if (h == "claude") { write_managed(root, ".claude/rules/stack-${st_name}.md", "---\npaths:\n  - \"**/*.blood\"\n  - \"**/package.blood\"\n---\n\n${sbody}\n", mut files)? }
+            else if (h == "antigravity") { write_managed(root, ".agents/rules/stack-${st_name}.md", "---\ndescription: ${std.json.encode<str>(sdesc)}\ntrigger: glob\nglobs:\n  - \"**/*.blood\"\n---\n\n${sbody}\n", mut files)? }
+            else if (h == "cursor") { write_managed(root, ".cursor/rules/stack-${st_name}.mdc", "---\ndescription: ${std.json.encode<str>(sdesc)}\nglobs: [\"**/*.blood\"]\nalwaysApply: false\n---\n\n${sbody}\n", mut files)? }
+            else if (h == "copilot") { write_managed(root, ".github/instructions/stack-${st_name}.instructions.md", "---\napplyTo: \"**/*.blood,**/package.blood\"\n---\n\n${sbody}\n", mut files)? }
+        }
+    }
+    if (has_claude) {
+        mirror_claude_skills(root, mut files)?
+        write_claude_settings(root, mut files)?
+    }
+    let state = InstallState { schema_version: INSTALL_STATE_SCHEMA, harnesses: harnesses.clone(), stacks: stacks.clone(), roles: roles.clone(), files }
+    ssn_common.atomic_write_text(std.path.join(root, INSTALL_STATE_REL), "${std.json.encode<InstallState>(state)}\n")?
+    install_git_hook(root)?
+    (true, "{\"ok\":true,\"compiledAgents\":${a_names.len()},\"compiledStacks\":${json_str_list(stacks.view_of())},\"harnesses\":${json_str_list(harnesses.view_of())},\"roles\":${json_str_list(roles.view_of())},\"appliedRoleContracts\":${json_str_list(applied_roles.view_of())},\"managedCount\":${state.files.len()}}")
+}
+
+priv fn remove_empty_dir(p: str) needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(p) { .Ok(es) => es, .Err(_) => return }
+    if (entries.len() == 0u64) { let _ = match try std.sys.Fs.remove(p) { .Ok(_) => (), .Err(_) => () } }
+}
+
+pub fn cmd_clean(root: str, force: bool) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state_p = std.path.join(root, INSTALL_STATE_REL)
+    let raw = read_text_opt(state_p) ?? return (true, "{\"ok\":true,\"removed\":0}")
+    let st_opt: Option<InstallState> = try std.json.decode<InstallState>(raw)
+    let st = st_opt ?? return (false, "{\"ok\":false,\"error\":\"malformed install-state.json\"}")
+    let removed: u64 = 0u64
+    let kept: Vec<ReceiptFile> = []
+    for f in st.files {
+        let full = std.path.join(root, f.path)
+        if (!exists_bool(full)) { continue }
+        let cur = read_text_opt(full) ?? continue
+        if (!force && sha256_text(cur) != f.sha256) {
+            kept.push(f.clone())
+            continue
+        }
+        let _ = match try std.sys.Fs.remove(full) { .Ok(_) => (), .Err(_) => () }
+        removed = removed + 1u64
+    }
+    let prunable = [
+        ".claude/agents", ".claude/rules", ".claude/skills/ssn-director", ".claude/skills/ssn-dev",
+        ".claude/skills/ssn-ship", ".claude/skills/ssn-security", ".claude/skills/ssn-canvas",
+        ".claude/skills/ssn-docs", ".claude/skills", ".claude", ".codex/agents", ".codex",
+        ".opencode/agents", ".opencode/plugins", ".opencode", ".agents/rules",
+        ".cursor/agents", ".github/agents", ".github/instructions",
+    ]
+    for d in prunable { remove_empty_dir(std.path.join(root, d)) }
+    if (kept.len() == 0u64) {
+        let _ = match try std.sys.Fs.remove(state_p) { .Ok(_) => (), .Err(_) => () }
+    } else {
+        let next = InstallState { schema_version: st.schema_version, harnesses: st.harnesses, stacks: st.stacks, roles: st.roles, files: kept }
+        ssn_common.atomic_write_text(state_p, "${std.json.encode<InstallState>(next)}\n")?
+    }
+    (true, "{\"ok\":true,\"removed\":${removed}}")
+}

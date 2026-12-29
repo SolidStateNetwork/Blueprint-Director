@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Shell tokenizer and destructive command / Git hook-bypass guard.
+namespace ssn_hooks
+
+priv fn is_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 }
+
+priv fn is_env_assign(tok: str) -> bool {
+    let eq = ssn_common.find_opt(tok, "=", 0u64) ?? return false
+    if (eq == 0u64) { return false }
+    let b0 = tok.byte(0u64)
+    if (!ssn_common.is_ascii_lower(b0) && !ssn_common.is_ascii_upper(b0) && b0 != 95u8) { return false }
+    for i in 1..eq {
+        let b = tok.byte(i)
+        if (!ssn_common.is_ascii_alnum(b) && b != 95u8) { return false }
+    }
+    true
+}
+
+priv fn push_tok_buf(mut buf: std.bytes.Bytes, mut tokens: Vec<str>, started: bool) -> bool {
+    if (started) { let s_opt: Option<str> = try buf.to_str(); tokens.push(s_opt ?? ""); buf.clear() }
+    false
+}
+
+priv fn push_seg_buf(mut buf: std.bytes.Bytes, mut tokens: Vec<str>, mut segs: Vec<Vec<str>>, started: bool) -> bool {
+    let _ = push_tok_buf(mut buf, mut tokens, started)
+    if (tokens.len() > 0u64) {
+        let copy: Vec<str> = []
+        for t in tokens { copy.push(t.clone()) }
+        segs.push(move copy)
+        tokens.clear()
+    }
+    false
+}
+
+pub fn split_shell_commands(cmd: str) -> Vec<Vec<str>> {
+    let segs: Vec<Vec<str>> = []
+    let tokens: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    let quote: u8 = 0u8
+    let started = false
+    let i: u64 = 0u64
+    let n = cmd.len()
+    while (i < n) {
+        let b = cmd.byte(i)
+        if (quote == 39u8) {
+            if (b == 39u8) { quote = 0u8 } else { buf.push_byte(b) }
+            i = i + 1u64; continue
+        }
+        if (quote == 34u8) {
+            if (b == 92u8 && i + 1u64 < n) {
+                let nxt = cmd.byte(i + 1u64)
+                if (nxt == 34u8 || nxt == 92u8 || nxt == 36u8 || nxt == 96u8) { buf.push_byte(nxt); i = i + 2u64; continue }
+            }
+            if (b == 34u8) { quote = 0u8 } else { buf.push_byte(b) }
+            i = i + 1u64; continue
+        }
+        if (b == 92u8 && i + 1u64 < n) { buf.push_byte(cmd.byte(i + 1u64)); started = true; i = i + 2u64; continue }
+        if (b == 39u8 || b == 34u8) { quote = b; started = true; i = i + 1u64; continue }
+        if (b == 35u8 && !started) { while (i < n && cmd.byte(i) != 10u8) { i = i + 1u64 }; started = push_seg_buf(mut buf, mut tokens, mut segs, started); continue }
+        if (b == 59u8 || b == 10u8) { started = push_seg_buf(mut buf, mut tokens, mut segs, started); i = i + 1u64; continue }
+        if ((b == 38u8 || b == 124u8) && ((i + 1u64 < n && cmd.byte(i + 1u64) == b) || b == 124u8)) {
+            if (i + 1u64 < n && cmd.byte(i + 1u64) == b) { i = i + 1u64 }
+            started = push_seg_buf(mut buf, mut tokens, mut segs, started); i = i + 1u64; continue
+        }
+        if (is_ws(b)) { started = push_tok_buf(mut buf, mut tokens, started); i = i + 1u64; continue }
+        buf.push_byte(b); started = true; i = i + 1u64
+    }
+    let _ = push_seg_buf(mut buf, mut tokens, mut segs, started)
+    segs
+}
+
+priv fn norm_bin_name(raw: str) -> str {
+    let base = std.text.ascii_lower_str(ssn_common.basename(raw))
+    if (base.ends_with(".exe")) { base[0u64..(base.len() - 4u64)].clone() } else { base }
+}
+
+priv fn unwrap_tokens(raw: [str]) -> Vec<str> {
+    let i: u64 = 0u64
+    while (i < raw.len() && is_env_assign(raw[i])) { i = i + 1u64 }
+    while (i < raw.len()) {
+        let head = norm_bin_name(raw[i])
+        if (head == "command" || head == "nohup") { i = i + 1u64 }
+        else if (head == "env") { i = i + 1u64; while (i < raw.len() && (raw[i].starts_with("-") || is_env_assign(raw[i]))) { i = i + 1u64 } }
+        else if (head == "sudo") {
+            i = i + 1u64
+            while (i < raw.len() && raw[i].starts_with("-")) {
+                let t = raw[i]
+                if (t == "-u" || t == "-g" || t == "-C" || t == "-D" || t == "-R" || t == "-T") { i = i + 1u64 }
+                i = i + 1u64
+            }
+        } else { break }
+    }
+    let out: Vec<str> = []
+    while (i < raw.len()) { out.push(raw[i].clone()); i = i + 1u64 }
+    out
+}
+
+priv fn is_git_global_val_opt(t: str) -> bool { t == "-C" || t == "-c" || t == "--git-dir" || t == "--work-tree" || t == "--namespace" || t == "--config-env" }
+priv fn is_commit_val_opt(t: str) -> bool { t == "-m" || t == "--message" || t == "-F" || t == "--file" || t == "-C" || t == "--reuse-message" || t == "-c" || t == "--reedit-message" || t == "--author" || t == "--date" || t == "--template" || t == "-t" || t == "--fixup" || t == "--squash" || t == "--trailer" || t == "--pathspec-from-file" }
+priv fn is_push_val_opt(t: str) -> bool { t == "-o" || t == "--push-option" || t == "--repo" || t == "--receive-pack" || t == "--exec" }
+
+priv fn is_main_ref(ref_s: str) -> bool {
+    let r = if (ref_s.starts_with("+")) { ref_s[1u64..ref_s.len()].clone() } else { ref_s.clone() }
+    let tail = match ssn_common.find_opt(r, ":", 0u64) { .Some(col) => r[(col + 1u64)..r.len()].clone(), .None => r }
+    let low = std.text.ascii_lower_str(tail)
+    low == "main" || low == "master" || low == "refs/heads/main" || low == "refs/heads/master"
+}
+
+priv fn is_short_alpha_flag(t: str) -> bool {
+    if (t.len() < 2u64 || t.byte(0u64) != 45u8) { return false }
+    for i in 1..t.len() {
+        let b = t.byte(i)
+        if (!ssn_common.is_ascii_lower(b) && !ssn_common.is_ascii_upper(b)) { return false }
+    }
+    true
+}
+
+priv fn is_blocked_git_cfg(key_raw: str) -> bool {
+    let eq = ssn_common.find_opt(key_raw, "=", 0u64) ?? key_raw.len()
+    let k = std.text.ascii_lower_str(key_raw[0u64..eq].trim())
+    k == "core.hookspath" || k == "include.path" || (k.starts_with("includeif.") && k.ends_with(".path"))
+}
+
+priv fn check_git_tokens(args: [str]) -> Option<str> {
+    let i: u64 = 0u64
+    while (i < args.len() && args[i].starts_with("-")) {
+        let tok = args[i]
+        if (tok == "--") { return .None }
+        if (tok == "-c" || tok.starts_with("-c")) {
+            let spec = if (tok == "-c") {
+                i = i + 1u64
+                if (i < args.len()) { args[i].clone() } else { "" }
+            } else { tok[2u64..tok.len()].clone() }
+            if (is_blocked_git_cfg(spec)) {
+                return .Some("Overriding Git hooks configuration (core.hooksPath / include.path) is blocked.")
+            }
+            i = i + 1u64
+            continue
+        }
+        if (is_git_global_val_opt(tok)) { i = i + 2u64 } else { i = i + 1u64 }
+    }
+    if (i >= args.len()) { return .None }
+    let sub = std.text.ascii_lower_str(args[i])
+    let start = i + 1u64
+    let dash_at = args.len()
+    let k = start
+    while (k < args.len()) { if (args[k] == "--") { dash_at = k; break }; k = k + 1u64 }
+    if (sub == "commit") {
+        let j = start
+        while (j < dash_at) {
+            let t = args[j]
+            if (t == "--no-verify") { return .Some("Bypassing Git commit hooks (--no-verify) is blocked.") }
+            if (is_commit_val_opt(t)) { j = j + 2u64; continue }
+            if (is_short_alpha_flag(t)) {
+                for p in 1..t.len() {
+                    let b = t.byte(p)
+                    if (b == 110u8) { return .Some("Bypassing Git commit hooks (-n / --no-verify) is blocked.") }
+                    if (b == 109u8 || b == 70u8 || b == 67u8 || b == 99u8 || b == 116u8 || b == 117u8 || b == 83u8) {
+                        if (p == t.len() - 1u64 && b != 117u8 && b != 83u8) { j = j + 1u64 }
+                        break
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+    } else if (sub == "push" || sub == "merge" || sub == "rebase" || sub == "am") {
+        let has_force = false
+        let has_lease = false
+        let pos: Vec<str> = []
+        let j = start
+        while (j < args.len()) {
+            let t = args[j]
+            if (t == "--") {
+                let m = j + 1u64
+                while (m < args.len()) { pos.push(args[m].clone()); m = m + 1u64 }
+                break
+            }
+            if (t == "--no-verify") { return .Some("Bypassing Git ${sub} hooks (--no-verify) is blocked.") }
+            if (sub == "push" && is_push_val_opt(t)) { j = j + 2u64; continue }
+            if (t == "--force" || (t.starts_with("-") && !t.starts_with("--") && t.contains("f"))) { has_force = true }
+            else if (t.starts_with("--force-with-lease")) { has_lease = true }
+            else if (!t.starts_with("-")) { pos.push(t.clone()) }
+            j = j + 1u64
+        }
+        if (sub == "push") {
+            let has_refs = pos.len() > 1u64
+            let bad_main = false
+            for idx in 1..pos.len() {
+                let r = pos[idx]
+                if ((r.starts_with("+") && is_main_ref(r)) || ((has_force || has_lease) && is_main_ref(r))) { bad_main = true }
+            }
+            if (bad_main || (has_force && !has_refs)) {
+                return .Some("Force-pushing to main/master (or unbounded git push --force) is blocked.")
+            }
+        }
+    } else if (sub == "reset") {
+        for j in start..dash_at { if (args[j] == "--hard") { return .Some("Destructive git reset --hard is blocked.") } }
+    } else if (sub == "clean") {
+        let has_dry = false
+        let has_f = false
+        for j in start..dash_at {
+            let t = args[j]
+            if (t == "--dry-run" || (is_short_alpha_flag(t) && t.contains("n"))) { has_dry = true }
+            if (t == "--force" || (is_short_alpha_flag(t) && t.contains("f"))) { has_f = true }
+        }
+        if (!has_dry && has_f) { return .Some("Destructive git clean -f/-fd is blocked.") }
+    }
+    .None
+}
+
+priv fn check_rm_tokens(args: [str], root: str) -> Option<str> needs { std.sys.Env } {
+    let rec = false
+    let end_opts = false
+    let targets: Vec<str> = []
+    for t in args {
+        if (!end_opts && t == "--") { end_opts = true; continue }
+        if (!end_opts && t.starts_with("-") && t.len() > 1u64) {
+            if (t == "--recursive" || (!t.starts_with("--") && (t.contains("r") || t.contains("R")))) { rec = true }
+            continue
+        }
+        targets.push(t.clone())
+    }
+    if (!rec) { return .None }
+    let home = std.path.normalize(std.sys.Env.var("HOME") ?? "")
+    let norm_root = std.path.normalize(root)
+    for raw in targets {
+        let t = raw.trim()
+        while (t.len() > 1u64 && t.ends_with("/")) { t = t[0u64..(t.len() - 1u64)].clone() }
+        if (t == "/" || t == "/*" || t == "~" || t == "~/*" || t == "$$HOME" || t == "$${HOME}" || t == "$$HOME/*" || t == "$${HOME}/*" || t == "." || t == "..") {
+            return .Some("Destructive recursive delete target \"${raw}\" is blocked.")
+        }
+        let res = std.path.normalize(std.path.join(norm_root, raw))
+        if (res == "/" || (home.len() > 0u64 && res == home) || res == norm_root) {
+            return .Some("Destructive recursive delete of protected root \"${raw}\" is blocked.")
+        }
+    }
+    .None
+}
+
+pub fn inspect_shell_command(cmd: str, root: str, depth: u64) -> Option<str> needs { std.sys.Env } {
+    if (cmd.len() == 0u64 || depth > 2u64) { return .None }
+    for seg in split_shell_commands(cmd) {
+        let tokens = unwrap_tokens(seg.view_of())
+        if (tokens.len() == 0u64) { continue }
+        let bin = norm_bin_name(tokens[0u64])
+        let args: Vec<str> = []
+        for idx in 1..tokens.len() { args.push(tokens[idx].clone()) }
+        if (bin == "sh" || bin == "bash" || bin == "zsh") {
+            for idx in 0..args.len() {
+                if (args[idx] == "-c" && idx + 1u64 < args.len()) {
+                    match inspect_shell_command(args[idx + 1u64], root, depth + 1u64) {
+                        .Some(r) => return .Some(r),
+                        .None => {}
+                    }
+                }
+            }
+        }
+        if (bin == "git") {
+            match check_git_tokens(args.view_of()) { .Some(r) => return .Some(r), .None => {} }
+        } else if (bin == "rm") {
+            match check_rm_tokens(args.view_of(), root) { .Some(r) => return .Some(r), .None => {} }
+        }
+    }
+    .None
+}

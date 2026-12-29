@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Unit, property, and live FFmpeg/libass tests for ssn_director v2.1.
+namespace ssn_director
+
+test "7-rule Delta-Motion prompt compiler validates good and rejects all 7 bad cases" {
+    let good = "Single continuous unbroken shot, no scene cuts.\nUse the attached image as the exact opening frame.\nCamera: 35mm medium shot on a locked-off tripod.\nAction: [0-3s] The mechanic lowers the brass key. [3-6s] When the green LED blinks, he whispers \"Step back! Do not touch that cabinet, never look down!\"\nBackground, lighting, and wardrobe remain completely still and unchanged.\nSound design: faint hum, relay click, and muffled voice. No background music."
+    assert validate_video_prompt(good, "i2v")?.ok
+    assert !validate_video_prompt(good.replace("Single continuous unbroken shot, no scene cuts.\n", ""), "i2v")?.ok
+    assert !validate_video_prompt("<FIRST_FRAME> ${good}", "i2v")?.ok
+    assert !validate_video_prompt(good.replace("Background, lighting, and wardrobe remain completely still and unchanged.", "Do not open the briefcase and no people in room."), "i2v")?.ok
+    assert !validate_video_prompt(good.replace("35mm medium shot", "8K hyper-realistic masterpiece medium shot"), "i2v")?.ok
+    assert !validate_video_prompt(good.replace("locked-off tripod.", "locked-off tripod with fast dolly push-in."), "i2v")?.ok
+    assert !validate_video_prompt(good.replace("No background music.", ""), "i2v")?.ok
+}
+
+test "storyboard planner, scdet, volumedetect, signalstats, and ASS color helpers" {
+    let p1 = build_storyboard_plan(1u64, "9:16", false, "")?
+    assert !p1.filter_complex.contains("xstack")
+    assert p1.filler_count == 0u64
+    let p3 = build_storyboard_plan(3u64, "9:16", true, "C:/Windows/Fonts/arialbd.ttf")?
+    assert p3.filter_complex.contains("xstack=inputs=3")
+    assert p3.filter_complex.contains("C\\:/Windows/Fonts/arialbd.ttf")
+    let p5 = build_storyboard_plan(5u64, "9:16", false, "")?
+    assert p5.cols == 4u64 && p5.rows == 2u64 && p5.filler_count == 3u64
+    let sc = "[scdet @ 0x1] lavfi.scd.score: 18.500, lavfi.scd.time: 0.04\n[scdet @ 0x1] lavfi.scd.score: 22.125, lavfi.scd.time: 1.84\n[scdet @ 0x1] lavfi.scd.score: 24.000, lavfi.scd.time: 1.85\n"
+    let cuts = parse_scdet_output(sc)
+    assert cuts.len() == 1u64 && cuts[0u64].score == 24.0
+    let vd0 = parse_volumedetect_output("n_samples: 0\n")
+    assert vd0.is_silent && vd0.mean_db == -91.0
+    let vd_clip = parse_volumedetect_output("n_samples: 48000\nmean_volume: -6.0 dB\nmax_volume: 0.0 dB\n")
+    assert vd_clip.is_clipping
+    assert hex_to_ass_bgr("#C9410C", "00")? == "&H000C41C9"
+    assert sanitize_ass_text("Hi {tag}\nline2") == "Hi (tag)\\Nline2"
+    assert compute_color_match_eq(240.0, 10.0, 40.0, 80.0) == "eq=brightness=-0.080:saturation=1.120"
+}
+
+test "end-to-end FFmpeg/libass mastering pipeline with cache hit and share copy" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssn-dir-e2e")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = std.path.join(tmp.path(), "workspace")
+        let inbox = std.path.join(ws, "inbox")
+        ssn_common.ensure_dir_all(inbox)?
+        let k1 = std.path.join(inbox, "k1.png")
+        let c1 = std.path.join(inbox, "c1.mp4")
+        let c2 = std.path.join(inbox, "c2.mp4")
+        let c2r = std.path.join(inbox, "c2r.mp4")
+        let score = std.path.join(inbox, "score.mp3")
+        let _ = run_proc_ok("ffmpeg", ["-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x141820:s=360x640:d=1", "-frames:v", "1", k1.clone()])?
+        let _ = run_proc_ok("ffmpeg", ["-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x141820:s=360x640:d=1.8", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.8", "-af", "volume=+6dB", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", c1.clone()])?
+        let _ = run_proc_ok("ffmpeg", ["-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0xD0D0D0:s=360x640:d=1.8", "-f", "lavfi", "-i", "sine=frequency=330:duration=1.8", "-af", "volume=-45dB", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", c2.clone()])?
+        let _ = run_proc_ok("ffmpeg", ["-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0xD0D0D0:s=360x640:d=1.9", "-f", "lavfi", "-i", "sine=frequency=330:duration=1.9", "-af", "volume=-45dB", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", c2r.clone()])?
+        let _ = run_proc_ok("ffmpeg", ["-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=2.5", "-c:a", "libmp3lame", score.clone()])?
+
+        let _ = cmd_init(ws, "e2e-reel", "9:16", 30u64, 2u64, "")?
+        let sb = cmd_storyboard_sheet(ws, "e2e-reel", "9:16", [k1.clone()], "")?
+        assert sb.contains("\"ok\":true")
+        let r1 = cmd_probe_and_extract(ws, "e2e-reel", 1u64, c1, "9:16", 14.0, 0u64, true, "", true)?
+        assert r1.contains("\"take_registered\":true")
+        let r2 = cmd_probe_and_extract(ws, "e2e-reel", 2u64, c2, "9:16", 14.0, 0u64, false, "", true)?
+        assert r2.contains("\"take_registered\":true")
+        let dirs = ensure_story_dirs(ws, "e2e-reel")?
+        let ec_out = std.path.join(dirs.story, "end_card.png")
+        let (w, h) = render_end_card(dirs.story, "9:16", "Pruefung fuer Geraete", "Qualitaet", "example.com", "#0E1013", "#C9410C", "#F9F9F8", ec_out)?
+        assert w == 1080u64 && h == 1920u64
+
+        let opts = AssembleOpts { slug: "e2e-reel", aspect: "9:16", clips: [], allow_partial: false, music: score.clone(), music_db: -14.0, music_unducked_db: -8.5, duck_music: true, voiceover: "", end_card: ec_out.clone(), end_card_sec: 0.6, trim_head: 0.0, trim_tail: 0.0, cut_on_action: true, fade_ms: 80u64, speech_guard_db: -28.0, speech_guard: true, color_match: true, film_grain: true, share_copy: true, share_max_mb: 14.5, captions_file: "", burn_captions: false, fps: 30u64, max_mb: 58.0 }
+        let a1 = cmd_assemble(ws, opts)?
+        assert a1.contains("\"cached_segments\":0") && a1.contains("\"ducking_applied\":true")
+        let _ = cmd_probe_and_extract(ws, "e2e-reel", 2u64, c2r, "9:16", 14.0, 0u64, false, "", true)?
+        let a2 = cmd_assemble(ws, AssembleOpts { slug: "e2e-reel", aspect: "9:16", clips: [], allow_partial: false, music: score, music_db: -14.0, music_unducked_db: -8.5, duck_music: true, voiceover: "", end_card: ec_out, end_card_sec: 0.6, trim_head: 0.0, trim_tail: 0.0, cut_on_action: true, fade_ms: 80u64, speech_guard_db: -28.0, speech_guard: true, color_match: true, film_grain: true, share_copy: true, share_max_mb: 14.5, captions_file: "", burn_captions: false, fps: 30u64, max_mb: 58.0 })?
+        assert a2.contains("\"cached_segments\":1")
+    }
+}

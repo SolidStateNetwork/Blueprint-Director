@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// PreToolUse evaluator enforcing research read-only mode, linter/blood-lint protection, RoE, and shell guards.
+namespace ssn_hooks
+
+priv fn is_protected_linter_config(full_path: str) -> bool {
+    let base = std.text.ascii_lower_str(ssn_common.basename(full_path))
+    if (base == "blood-lint.json" || base == ".eslintrc" || base == ".eslintignore" || base == ".prettierrc" || base == ".prettierignore" || base == "biome.json" || base == "biome.jsonc" || base == ".biome.json" || base == ".biome.jsonc" || base == "ruff.toml" || base == ".ruff.toml" || base == ".shellcheckrc" || base == ".stylelintrc" || base == ".stylelintignore" || base == ".markdownlintrc" || base == ".markdownlintignore") {
+        return true
+    }
+    base.starts_with(".eslintrc.") || base.starts_with(".prettierrc.") || base.starts_with(".stylelintrc.") || base.starts_with(".markdownlint.") || base.starts_with(".markdownlintrc.") || base.starts_with("eslint.config.") || base.starts_with("prettier.config.") || base.starts_with("stylelint.config.")
+}
+
+priv fn path_exists_fail_closed(full_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(full_path)?
+        true
+    } catch {
+        e => {
+            if (!(e.kind is .NotFound)) { return true }
+            let base_low = std.text.ascii_lower_str(ssn_common.basename(full_path))
+            let parent = match try std.path.parent(full_path) { .Ok(p) => p, .Err(_) => "." }
+            let entries = match try std.sys.Fs.list(parent) { .Ok(es) => es, .Err(_) => return false }
+            for ent in entries {
+                if (std.text.ascii_lower_str(ent.name) == base_low) { return true }
+            }
+            false
+        }
+    }
+}
+
+pub fn evaluate_pre_tool(ev: HookEvent, rt: HookRuntime, root: str) -> HookDecision needs { std.sys.Fs, std.sys.Env } {
+    if (rt.profile == "off") { return allow() }
+    if (rt.mode == "research" && (ev.kind == "write" || ev.kind == "edit") && is_hook_active("pre:research-readonly", rt, true)) {
+        return deny("pre:research-readonly", "File modifications are blocked while SSN_MODE=research is active.")
+    }
+    if ((ev.kind == "write" || ev.kind == "edit") && is_hook_active("pre:config-protection", rt, false)) {
+        let high_risk: Vec<str> = if (rt.profile == "strict") { ssn_common.load_dev_profile(root).high_risk } else { [] }
+        for target in ev.target_paths {
+            let full = std.path.normalize(std.path.join(root, target))
+            let rel = std.path.relative(root, full).replace("\\", "/")
+            if (is_protected_linter_config(full) && path_exists_fail_closed(full)) {
+                return deny("pre:config-protection", "Modifying existing linter/formatter configuration (${ssn_common.basename(full)}) is blocked.")
+            }
+            if (high_risk.len() > 0u64 && !rel.starts_with("..") && ssn_common.matches_any_glob(rel, high_risk.view_of()) && path_exists_fail_closed(full)) {
+                return deny("pre:config-protection", "Modifying high-risk governance file (${rel}) is blocked under strict hook profile.")
+            }
+        }
+    }
+    if (is_hook_active("pre:roe-guard", rt, true)) {
+        match evaluate_roe_pre_tool(ev, root, rt.role) {
+            .Some(d) => return d,
+            .None => {}
+        }
+    }
+    if (ev.kind == "shell" && is_hook_active("pre:shell-guard", rt, true)) {
+        match inspect_shell_command(ev.command, root, 0u64) {
+            .Some(r) => return deny("pre:shell-guard", r),
+            .None => {}
+        }
+    }
+    allow()
+}

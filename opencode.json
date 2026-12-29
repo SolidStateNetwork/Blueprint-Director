@@ -8,9 +8,7 @@
     "ssn-memory": {
       "type": "local",
       "command": [
-        "node",
-        "--disable-warning=ExperimentalWarning",
-        ".agents/mcp/ssn-memory-mcp.mjs"
+        ".blood-bin/ssn-memory-mcp"
       ],
       "enabled": true
     }

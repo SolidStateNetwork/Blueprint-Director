@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Symlink-safe path confinement, slug validation, atomic writes, and fingerprints.
+namespace ssn_common
+
+pub const MAX_COPY_BYTES: u64 = 268_435_456
+
+pub fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+pub fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b)
+}
+
+pub fn is_lower_alnum(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_digit(b)
+}
+
+pub fn validate_slug(slug: str) -> str fails { std.Malformed } {
+    let n = slug.len()
+    if (n == 0u64 || n > 48u64) { fail std.Malformed { at: 0u64 } }
+    if (!is_lower_alnum(slug.byte(0u64))) { fail std.Malformed { at: 0u64 } }
+    for i in 1..n {
+        let b = slug.byte(i)
+        if (!is_lower_alnum(b) && b != 45u8) { fail std.Malformed { at: i } }
+    }
+    slug.clone()
+}
+
+pub fn validate_asset_key(key: str) -> str fails { std.Malformed } {
+    let n = key.len()
+    if (n == 0u64 || n > 48u64) { fail std.Malformed { at: 0u64 } }
+    if (!is_lower_alnum(key.byte(0u64))) { fail std.Malformed { at: 0u64 } }
+    for i in 1..n {
+        let b = key.byte(i)
+        if (!is_lower_alnum(b) && b != 45u8 && b != 95u8) { fail std.Malformed { at: i } }
+    }
+    key.clone()
+}
+
+pub fn sanitize_asset_key(raw: str) -> str fails { std.Malformed } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.new()
+    let prev_dash = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (is_lower_alnum(b) || b == 45u8 || b == 95u8) {
+            out.push_byte(b)
+            prev_dash = false
+        } else if (!prev_dash && out.len() > 0u64) {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let s = out.to_str()?
+    let trimmed = trim_edge_sep(s)
+    let end = trimmed.len()
+    if (end > 48u64) { end = 48u64 }
+    let sliced = trim_edge_sep(trimmed[0..end]).clone()
+    validate_asset_key(sliced)?
+}
+
+priv fn trim_edge_sep(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = s.len()
+    while (lo < hi && (s.byte(lo) == 45u8 || s.byte(lo) == 95u8)) { lo = lo + 1u64 }
+    while (hi > lo && (s.byte(hi - 1u64) == 45u8 || s.byte(hi - 1u64) == 95u8)) { hi = hi - 1u64 }
+    s[lo..hi]
+}
+
+pub fn normalize_lf(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+pub fn ext_lower(p: str) -> str {
+    let s = p.replace("\\", "/")
+    let slash: u64 = 0u64
+    let has_slash = false
+    let dot: u64 = 0u64
+    let has_dot = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == 47u8) {
+            slash = i
+            has_slash = true
+            has_dot = false
+        } else if (b == 46u8) {
+            dot = i
+            has_dot = true
+        }
+    }
+    if (!has_dot || (has_slash && dot <= slash + 1u64) || (!has_slash && dot == 0u64)) {
+        return ""
+    }
+    std.text.ascii_lower_str(s[dot..s.len()].clone())
+}
+
+pub fn basename(p: str) -> str {
+    let s = p.replace("\\", "/")
+    let end = s.len()
+    while (end > 1u64 && s.byte(end - 1u64) == 47u8) { end = end - 1u64 }
+    let trimmed = s[0..end]
+    let start: u64 = 0u64
+    for i in 0..trimmed.len() {
+        if (trimmed.byte(i) == 47u8) { start = i + 1u64 }
+    }
+    trimmed[start..trimmed.len()].clone()
+}
+
+pub fn is_absolute_path(p: str) -> bool {
+    if (p.len() == 0u64) { return false }
+    if (p.byte(0u64) == 47u8 || p.byte(0u64) == 92u8) { return true }
+    p.len() >= 3u64 && (is_ascii_lower(p.byte(0u64)) || is_ascii_upper(p.byte(0u64))) && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8)
+}
+
+pub fn has_traversal_segment(rel: str) -> bool {
+    let norm = rel.replace("\\", "/")
+    for seg in norm.split("/") {
+        if (seg == "..") { return true }
+    }
+    false
+}
+
+pub fn path_is_within(base: str, candidate: str) -> bool {
+    let b = std.path.normalize(base).replace("\\", "/")
+    let c = std.path.normalize(candidate).replace("\\", "/")
+    if (b.len() == 0u64 || c.len() == 0u64) { return false }
+    let b_trim = if (b.len() > 1u64 && b.ends_with("/")) { b[0..(b.len() - 1u64)].clone() } else { b.clone() }
+    if (c == b_trim) { return true }
+    if (b_trim == "/") { return c.starts_with("/") }
+    c.starts_with("${b_trim}/")
+}
+
+pub fn assert_no_symlink(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = try {
+        let st = std.sys.Fs.lstat(path)?
+        if (st.kind is .Symlink) {
+            fail std.sys.io(std.sys.IoKind.Denied, "symlink rejected: ${path}")
+        }
+        true
+    } catch {
+        e => {
+            if (e.kind is .NotFound) { false } else { fail e }
+        }
+    }
+    let _ = exists
+}
+
+pub fn check_no_symlink_components(base: str, candidate: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.path.normalize(base)
+    let c = std.path.normalize(candidate)
+    if (!path_is_within(b, c)) {
+        fail std.sys.io(std.sys.IoKind.Denied, "path escapes root: ${candidate}")
+    }
+    assert_no_symlink(b)?
+    if (b == c) { return }
+    let rel = std.path.relative(b, c)
+    let cur = b.clone()
+    for part in rel.replace("\\", "/").split("/") {
+        if (part.len() == 0u64 || part == ".") { continue }
+        if (part == "..") {
+            fail std.sys.io(std.sys.IoKind.Denied, "traversal rejected: ${candidate}")
+        }
+        cur = std.path.join(cur, part)
+        assert_no_symlink(cur)?
+    }
+}
+
+pub fn ensure_dir_all(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let norm = std.path.normalize(dir).replace("\\", "/")
+    if (norm.len() == 0u64 || norm == ".") { return }
+    let abs = norm.starts_with("/")
+    let cur = if (abs) { "/" } else { "" }
+    for part in norm.split("/") {
+        if (part.len() == 0u64 || part == ".") { continue }
+        if (cur.len() == 0u64) {
+            cur = part.clone()
+        } else if (cur == "/") {
+            cur = "/${part}"
+        } else {
+            cur = "${cur}/${part}"
+        }
+        let exists = try {
+            let st = std.sys.Fs.lstat(cur)?
+            if (st.kind is .Symlink) {
+                fail std.sys.io(std.sys.IoKind.Denied, "symlink directory rejected: ${cur}")
+            }
+            if (!(st.kind is .Dir)) {
+                fail std.sys.io(std.sys.IoKind.NotDir, "expected directory: ${cur}")
+            }
+            true
+        } catch {
+            e => {
+                if (e.kind is .NotFound) { false } else { fail e }
+            }
+        }
+        if (!exists) {
+            std.sys.Fs.create_dir(cur)?
+        }
+    }
+}
+
+pub fn resolve_contained_file(raw_path: str, ws_root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (raw_path.len() == 0u64 || raw_path.contains("\0")) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "empty or invalid input path")
+    }
+    let root_real = std.path.resolve(ws_root)?
+    let cand = if (is_absolute_path(raw_path)) {
+        std.path.normalize(raw_path)
+    } else {
+        std.path.normalize(std.path.join(root_real, raw_path))
+    }
+    let st = std.sys.Fs.lstat(cand)?
+    if (st.kind is .Symlink) {
+        fail std.sys.io(std.sys.IoKind.Denied, "symlink input rejected: ${raw_path}")
+    }
+    if (!(st.kind is .File)) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "input is not a regular file: ${raw_path}")
+    }
+    if (st.len == 0u64) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "input file is empty: ${raw_path}")
+    }
+    let real = std.path.resolve(cand)?
+    if (!path_is_within(root_real, real)) {
+        fail std.sys.io(std.sys.IoKind.Denied, "input escapes workspace root: ${raw_path}")
+    }
+    check_no_symlink_components(root_real, real)?
+    real
+}
+
+pub fn atomic_write_text(target: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = match try std.path.parent(target) { .Ok(p) => p, .Err(_) => "." }
+    ensure_dir_all(parent)?
+    assert_no_symlink(target)?
+    let lf = normalize_lf(content)
+    let raw = std.bytes.of_str(lf)
+    std.sys.Fs.write_atomic(target, raw.view_of())?
+}
+
+pub fn atomic_copy_file(src: str, dst: str, max_bytes: u64 = MAX_COPY_BYTES) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert_no_symlink(src)?
+    assert_no_symlink(dst)?
+    let st = std.sys.Fs.lstat(src)?
+    if (!(st.kind is .File)) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "copy source is not a regular file: ${src}")
+    }
+    if (st.len == 0u64 || st.len > max_bytes) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "source file size out of bounds: ${src}")
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(src, max_bytes)?
+    let parent = match try std.path.parent(dst) { .Ok(p) => p, .Err(_) => "." }
+    ensure_dir_all(parent)?
+    std.sys.Fs.write_atomic(dst, data.view_of())?
+    data.len()
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+pub fn fast_file_fingerprint(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if (st.kind is .Symlink || !(st.kind is .File)) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "fingerprint target is not a regular file: ${path}")
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let meta = "${st.len}:${st.modified.ns}:"
+    h.update(std.bytes.of_str(meta).view_of())
+    let head_len = std.num.min<u64>(st.len, 65536u64)
+    if (head_len > 0u64) {
+        let head = std.sys.Fs.read_exact_at(fd, 0u64, head_len)?
+        h.update(head.view_of())
+    }
+    if (st.len > 65536u64) {
+        let tail_at = st.len - 65536u64
+        let tail = std.sys.Fs.read_exact_at(fd, tail_at, 65536u64)?
+        h.update(tail.view_of())
+    }
+    let hex = std.enc.hex_str(h.finish())
+    hex[0..24].clone()
+}

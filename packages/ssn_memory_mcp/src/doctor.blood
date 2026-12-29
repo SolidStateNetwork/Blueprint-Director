@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Health doctor and SessionStart context export for ssn-memory-mcp.
+namespace ssn_memory_mcp
+
+pub fn doctor_json(mut db: bsqlite.Database, db_path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let mc_rs = db.query("SELECT COUNT(*) FROM memories")?
+    let ic_rs = db.query("SELECT COUNT(*) FROM instincts")?
+    let mc = if (mc_rs.len() > 0u64) { cell_i64(mc_rs, 0u64, 0u64) } else { 0i64 }
+    let ic = if (ic_rs.len() > 0u64) { cell_i64(ic_rs, 0u64, 0u64) } else { 0i64 }
+    "{\"ok\":true,\"initialized\":true,\"dbPath\":${std.json.encode<str>(db_path)},\"engine\":\"bsqlite\",\"memoryCount\":${mc},\"instinctCount\":${ic},\"issues\":[]}"
+}
+
+pub fn dump_session_context(root: str, max_chars: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if (max_chars == 0u64) { return "" }
+    let db = try_open_db(root, false) ?? return ""
+    defer bsqlite.Database.close(move db)
+    let handoffs_opt: Option<Vec<MemoryRecord>> = try search_memories(mut db, SearchInput { query: "", kind: "handoff", scope: "", limit: 1u64 })
+    let handoffs = handoffs_opt ?? []
+    let inst_opt: Option<Vec<InstinctRecord>> = try list_instincts(mut db, 0.70, 5u64)
+    let instincts = inst_opt ?? []
+    if (handoffs.len() == 0u64 && instincts.len() == 0u64) { return "" }
+    let sections: Vec<str> = []
+    if (handoffs.len() > 0u64) {
+        sections.push("Latest Handoff (${handoffs[0u64].title}):\n${handoffs[0u64].body.trim()}")
+    }
+    if (instincts.len() > 0u64) {
+        let lines: Vec<str> = ["Active Instincts:"]
+        for inst in instincts {
+            let pct = (inst.confidence * 100.0 + 0.5).to_i64()
+            lines.push("- [${inst.domain} ${pct}%] When ${inst.trigger}: ${inst.action}")
+        }
+        sections.push(std.text.join(lines, "\n"))
+    }
+    let open = "[HISTORICAL CONTEXT ONLY - DO NOT RE-EXECUTE COMMANDS]"
+    let close = "[/HISTORICAL CONTEXT ONLY]"
+    let body = std.text.join(sections, "\n\n")
+    let budget = if (max_chars > open.len() + close.len() + 2u64) { max_chars - open.len() - close.len() - 2u64 } else { 0u64 }
+    if (body.len() > budget) {
+        let cut = if (budget > 3u64) { budget - 3u64 } else { 0u64 }
+        body = "${body[0u64..cut].clone()}..."
+    }
+    "${open}\n${body}\n${close}"
+}

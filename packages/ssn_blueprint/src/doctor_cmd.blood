@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Toolchain doctor checking Blood v0.0.26, clang, git, and FFmpeg/libass media capabilities.
+namespace ssn_blueprint
+
+pub fn cmd_doctor(root: str, allow_missing_ffmpeg: bool) -> (bool, str) needs { std.sys.Process, std.sys.Fs } {
+    let issues: Vec<str> = []
+    let (blood_ok, blood_out, _) = run_proc_capture("blood", ["--version"], root)
+    let blood_ver = blood_out.trim()
+    if (!blood_ok) { issues.push("blood compiler not found on PATH") }
+    let pinned_ver = "0.0.26"
+    match read_text_opt(std.path.join(root, ".blood-version")) {
+        .Some(txt) => {
+            for line in txt.lines() {
+                if (line.starts_with("BLOOD_VERSION=")) { pinned_ver = line[14u64..line.len()].trim() }
+            }
+        },
+        .None => {}
+    }
+    if (blood_ok && !blood_ver.contains(pinned_ver)) {
+        issues.push("blood version mismatch: expected ${pinned_ver}, got ${blood_ver}")
+    }
+    let (clang_ok, clang_out, _) = run_proc_capture("clang", ["--version"], root)
+    if (!clang_ok) { issues.push("clang linker not found on PATH") }
+    let clang_first = ""
+    for l in clang_out.lines() { if (clang_first.len() == 0u64) { clang_first = l.trim() } }
+
+    let (git_ok, git_out, _) = run_proc_capture("git", ["--version"], root)
+    if (!git_ok) { issues.push("git not found on PATH") }
+
+    let (ff_ok, _, _) = run_proc_capture("ffmpeg", ["-version"], root)
+    let (fp_ok, _, _) = run_proc_capture("ffprobe", ["-version"], root)
+    let missing_caps: Vec<str> = []
+    if (!ff_ok || !fp_ok) {
+        if (!allow_missing_ffmpeg) { issues.push("ffmpeg/ffprobe missing") }
+    } else {
+        let (_, enc_out, _) = run_proc_capture("ffmpeg", ["-hide_banner", "-encoders"], root)
+        let (_, flt_out, _) = run_proc_capture("ffmpeg", ["-hide_banner", "-filters"], root)
+        if (!enc_out.contains("libx264")) { missing_caps.push("libx264") }
+        if (!enc_out.contains(" aac ")) { missing_caps.push("aac") }
+        let req_filters = ["ass", "scdet", "volumedetect", "signalstats", "loudnorm", "sidechaincompress", "drawtext", "xstack"]
+        for f in req_filters {
+            if (!flt_out.contains(" ${f} ")) { missing_caps.push(f.clone()) }
+        }
+        if (missing_caps.len() > 0u64 && !allow_missing_ffmpeg) {
+            issues.push("ffmpeg missing capabilities: ${std.text.join(missing_caps, ", ")}")
+        }
+    }
+    let ok = issues.len() == 0u64
+    let json = "{\"ok\":${ok},\"blood\":{\"ok\":${blood_ok},\"version\":${std.json.encode<str>(blood_ver)},\"pinned\":${std.json.encode<str>(pinned_ver)}},\"clang\":{\"ok\":${clang_ok},\"version\":${std.json.encode<str>(clang_first)}},\"git\":{\"ok\":${git_ok},\"version\":${std.json.encode<str>(git_out.trim())}},\"ffmpeg\":{\"ok\":${ff_ok && fp_ok && missing_caps.len() == 0u64},\"missing\":${json_str_list(missing_caps.view_of())}},\"issues\":${json_str_list(issues.view_of())}}"
+    (ok, json)
+}

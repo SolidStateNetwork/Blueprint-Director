@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Story workspace init, storyboard-sheet, probe-and-extract, and take registry operations.
+namespace ssn_director
+
+@derive(std.Json, Eq, Show)
+pub struct ShotTake {
+    pub shot: u64,
+    pub video: str,
+    pub duration: f64,
+    pub has_audio: bool,
+    pub fingerprint: str,
+    pub mean_db: f64,
+    pub yavg: f64,
+    pub satavg: f64,
+    pub last_frame_png: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectManifest {
+    pub slug: str,
+    pub aspect: str,
+    pub width: u64,
+    pub height: u64,
+    pub fps: u64,
+    pub shots: u64,
+    pub series_slug: str,
+    pub episode: u64,
+    pub approved_shots: Vec<ShotTake>,
+}
+
+pub struct StoryDirs {
+    pub story: str,
+    pub qa: str,
+    pub frames: str,
+    pub norm: str,
+}
+
+pub fn ensure_story_dirs(ws_root: str, slug: str) -> StoryDirs needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let _ = ssn_common.validate_slug(slug)?
+    let out_dir = std.path.join(ws_root, "out")
+    let stories_dir = std.path.join(out_dir, "stories")
+    let story = std.path.join(stories_dir, slug)
+    let qa = std.path.join(story, "qa")
+    let frames = std.path.join(story, "frames")
+    let norm = std.path.join(story, "norm")
+    ssn_common.ensure_dir_all(qa)?
+    ssn_common.ensure_dir_all(frames)?
+    ssn_common.ensure_dir_all(norm)?
+    ssn_common.check_no_symlink_components(ws_root, story)?
+    StoryDirs { story, qa, frames, norm }
+}
+
+pub fn confine_out_target(raw_out: str, story_dir: str, default_name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cand = if (raw_out.len() == 0u64) {
+        std.path.join(story_dir, default_name)
+    } else if (ssn_common.is_absolute_path(raw_out)) {
+        std.path.normalize(raw_out)
+    } else {
+        std.path.normalize(std.path.join(story_dir, raw_out))
+    }
+    let parent = match try std.path.parent(cand) { .Ok(p) => p, .Err(_) => story_dir.clone() }
+    let parent_real = std.path.resolve(parent)?
+    let story_real = std.path.resolve(story_dir)?
+    if (!ssn_common.path_is_within(story_real, parent_real)) {
+        fail std.sys.io(std.sys.IoKind.Denied, "--out must reside inside story output directory")
+    }
+    let base = ssn_common.basename(cand)
+    if (base.len() == 0u64 || base == "." || base == "..") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "--out must specify a regular filename")
+    }
+    let target = std.path.join(parent_real, base)
+    ssn_common.assert_no_symlink(target)?
+    target
+}
+
+pub fn check_aspect_mismatch(width: u64, height: u64, aspect: str) -> Option<str> {
+    if (width == 0u64 || height == 0u64) { return .Some("missing dimensions") }
+    let (tw, th) = match try aspect_dims(aspect) { .Ok(d) => d, .Err(_) => return .Some("unknown aspect") }
+    let target_r = tw.to_f64() / th.to_f64()
+    let actual_r = width.to_f64() / height.to_f64()
+    let diff = if (actual_r > target_r) { actual_r - target_r } else { target_r - actual_r }
+    if ((diff / target_r) > 0.08) {
+        return .Some("got ${width}x${height} (ratio ${ssn_common.fmt_fixed(actual_r, 3u64)}), expected ${aspect}")
+    }
+    .None
+}
+
+pub fn load_project(story_dir: str) -> ProjectManifest needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let p = std.path.join(story_dir, "project.json")
+    ssn_common.assert_no_symlink(p)?
+    let raw = std.sys.Fs.read_text(p)?
+    std.json.decode<ProjectManifest>(raw)?
+}
+
+pub fn save_project(story_dir: str, proj: ProjectManifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(story_dir, "project.json")
+    ssn_common.atomic_write_text(p, "${std.json.encode<ProjectManifest>(proj)}\n")?
+}
+
+pub fn register_shot_take(story_dir: str, take: ShotTake) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let proj = load_project(story_dir)?
+    let kept: Vec<ShotTake> = []
+    for existing in proj.approved_shots {
+        if (existing.shot != take.shot) { kept.push(existing.clone()) }
+    }
+    kept.push(take.clone())
+    kept.sort_by { a, b => std.Ord.cmp(a.shot, b.shot) }
+    proj.approved_shots = move kept
+    save_project(story_dir, proj)?
+}
+
+pub fn resolve_registered_clips(story_dir: str, allow_partial: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let proj = load_project(story_dir)?
+    if (proj.approved_shots.len() == 0u64) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "No approved shots registered in project.json; pass --clips or run probe-and-extract first")
+    }
+    let sorted = proj.approved_shots.clone()
+    sorted.sort_by { a, b => std.Ord.cmp(a.shot, b.shot) }
+    if (!allow_partial) {
+        let max_s = sorted[sorted.len() - 1u64].shot
+        for n in 1..=max_s {
+            let found = false
+            for t in sorted { if (t.shot == n) { found = true } }
+            if (!found) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "Missing registered shot S${ssn_common.pad2(n)} before assemble")
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for t in sorted { out.push(t.video.clone()) }
+    out
+}
+
+pub fn extract_frame(video: str, ts: f64, out_target: str, is_jpg: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let tmp = "${out_target}.tmp.${if (is_jpg) { "jpg" } else { "png" }}"
+    let args: Vec<str> = ["-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-ss", ssn_common.fmt_fixed(ts, 3u64), "-i", video.clone(), "-frames:v", "1"]
+    if (is_jpg) { args.push("-q:v"); args.push("2") }
+    args.push(tmp.clone())
+    let _ = run_proc_ok("ffmpeg", args.view_of())?
+    std.sys.Fs.rename(tmp, out_target)?
+}
+
+pub fn cmd_init(ws_root: str, slug: str, aspect_arg: str, fps_arg: u64, shots: u64, from_series: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let aspect = aspect_arg.clone()
+    let fps = if (fps_arg > 0u64) { fps_arg } else { 30u64 }
+    let ep: u64 = 0u64
+    let latest_lf = ""
+    let story_md = ""
+    if (from_series.len() > 0u64) {
+        let sdata = load_series(ws_root, from_series)?
+        if (aspect_arg.len() > 0u64 && aspect_arg != sdata.aspect) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "Aspect mismatch: series ${from_series} is locked to ${sdata.aspect}")
+        }
+        if (fps_arg > 0u64 && fps_arg != sdata.fps) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "FPS mismatch: series ${from_series} is locked to ${sdata.fps}")
+        }
+        aspect = sdata.aspect.clone()
+        fps = sdata.fps
+        ep = sdata.latest_episode + 1u64
+        latest_lf = sdata.latest_last_frame.clone()
+        story_md = build_sequel_story_template(slug, sdata, shots)
+    } else {
+        if (aspect != "9:16" && aspect != "16:9") {
+            fail std.sys.io(std.sys.IoKind.Invalid, "--aspect (9:16 or 16:9) is required when --from-series is omitted")
+        }
+        story_md = story_template(slug, aspect, shots)?
+    }
+    let (w, h) = aspect_dims(aspect)?
+    let dirs = ensure_story_dirs(ws_root, slug)?
+    let proj = ProjectManifest { slug: slug.clone(), aspect: aspect.clone(), width: w, height: h, fps, shots, series_slug: from_series.clone(), episode: ep, approved_shots: [] }
+    save_project(dirs.story, proj)?
+    let story_path = std.path.join(dirs.story, "STORY.md")
+    if (!(match try std.sys.Fs.exists(story_path) { .Ok(b) => b, .Err(_) => false })) {
+        ssn_common.atomic_write_text(story_path, story_md)?
+    }
+    "{\"ok\":true,\"story_dir\":${std.json.encode<str>(dirs.story)},\"project_json\":${std.json.encode<str>(std.path.join(dirs.story, "project.json"))},\"story_md\":${std.json.encode<str>(story_path)},\"aspect\":\"${aspect}\",\"width\":${w},\"height\":${h},\"fps\":${fps},\"series_slug\":${std.json.encode<str>(from_series)},\"episode\":${ep},\"latest_last_frame\":${std.json.encode<str>(latest_lf)}}"
+}
+
+pub fn cmd_storyboard_sheet(ws_root: str, slug: str, aspect: str, images: [str], raw_out: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dirs = ensure_story_dirs(ws_root, slug)?
+    let resolved: Vec<str> = []
+    let warnings: Vec<str> = []
+    for i in 0..images.len() {
+        let p = ssn_common.resolve_contained_file(images[i], ws_root)?
+        let meta = probe_media(p)?
+        match check_aspect_mismatch(meta.width, meta.height, aspect) {
+            .Some(w) => warnings.push("S${ssn_common.pad2(i + 1u64)}: ${w}"),
+            .None => {},
+        }
+        resolved.push(move p)
+    }
+    let font_path = detect_default_font()
+    let has_font = font_path.len() > 0u64
+    let plan = build_storyboard_plan(resolved.len(), aspect, has_font, font_path)?
+    let out_target = confine_out_target(raw_out, dirs.story, "storyboard_sheet.jpg")?
+    let tmp = "${out_target}.tmp.jpg"
+    let args: Vec<str> = ["-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
+    for img in resolved { args.push("-i"); args.push(img.clone()) }
+    for _ in 0..plan.filler_count {
+        args.push("-f"); args.push("lavfi"); args.push("-i"); args.push("color=c=0x101010:s=${plan.tile_w}x${plan.tile_h}:d=1")
+    }
+    args.push("-filter_complex"); args.push(plan.filter_complex.clone())
+    args.push("-map"); args.push("[vout]"); args.push("-frames:v"); args.push("1"); args.push("-q:v"); args.push("2"); args.push(tmp.clone())
+    let _ = run_proc_ok("ffmpeg", args.view_of())?
+    std.sys.Fs.rename(tmp, out_target)?
+    "{\"ok\":true,\"output\":${std.json.encode<str>(out_target)},\"count\":${resolved.len()},\"cols\":${plan.cols},\"rows\":${plan.rows},\"font_used\":${has_font},\"aspect_warnings\":${std.json.encode<Vec<str>>(warnings)}}"
+}
+
+pub fn cmd_probe_and_extract(ws_root: str, slug: str, shot: u64, raw_video: str, aspect: str, scdet_thresh: f64, max_cuts: u64, expect_speech: bool, ref_image: str, register: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if (shot < 1u64 || shot > 99u64) { fail std.sys.io(std.sys.IoKind.Invalid, "--shot must be between 1 and 99") }
+    let dirs = ensure_story_dirs(ws_root, slug)?
+    let video = ssn_common.resolve_contained_file(raw_video, ws_root)?
+    let meta = probe_media(video)?
+    let dur = if (meta.duration < 0.2) { 0.2 } else { meta.duration }
+    let tag = "shot${ssn_common.pad2(shot)}"
+    let p_start = std.path.join(dirs.qa, "${tag}_start.jpg")
+    let p_q1 = std.path.join(dirs.qa, "${tag}_q1.jpg")
+    let p_mid = std.path.join(dirs.qa, "${tag}_mid.jpg")
+    let p_q3 = std.path.join(dirs.qa, "${tag}_q3.jpg")
+    let p_end = std.path.join(dirs.qa, "${tag}_end.jpg")
+    let p_strip = std.path.join(dirs.qa, "${tag}_strip.jpg")
+    let last_png = std.path.join(dirs.frames, "${tag}_last_frame.png")
+
+    let ts0 = if (dur * 0.08 < 0.15) { dur * 0.08 } else { 0.15 }
+    extract_frame(video, ts0, p_start, true)?
+    extract_frame(video, dur * 0.25, p_q1, true)?
+    extract_frame(video, dur * 0.50, p_mid, true)?
+    extract_frame(video, dur * 0.75, p_q3, true)?
+    extract_frame(video, if (dur > 0.20) { dur - 0.20 } else { 0.0 }, p_end, true)?
+    extract_frame(video, if (dur > 0.15) { dur - 0.15 } else { 0.0 }, last_png, false)?
+
+    let strip_asp = if (aspect == "9:16" || aspect == "16:9") { aspect.clone() } else if (meta.height >= meta.width) { "9:16" } else { "16:9" }
+    let (tw, th) = strip_tile_dims(strip_asp)
+    let frames = [p_start.clone(), p_q1.clone(), p_mid.clone(), p_q3.clone(), p_end.clone()]
+    let chains: Vec<str> = []
+    let lbls: Vec<str> = []
+    let coords: Vec<str> = []
+    for i in 0..5u64 {
+        chains.push("[${i}:v]scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2:color=0x101010,setsar=1[s${i}]")
+        lbls.push("[s${i}]")
+        coords.push("${i * tw}_0")
+    }
+    chains.push("${std.text.join(lbls, "")}xstack=inputs=5:layout=${std.text.join(coords, "|")}[vout]")
+    let strip_tmp = "${p_strip}.tmp.jpg"
+    let s_args: Vec<str> = ["-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
+    for f in frames { s_args.push("-i"); s_args.push(f.clone()) }
+    s_args.push("-filter_complex"); s_args.push(std.text.join(chains, ";"))
+    s_args.push("-map"); s_args.push("[vout]"); s_args.push("-frames:v"); s_args.push("1"); s_args.push("-q:v"); s_args.push("2"); s_args.push(strip_tmp.clone())
+    let _ = run_proc_ok("ffmpeg", s_args.view_of())?
+    std.sys.Fs.rename(strip_tmp, p_strip)?
+
+    let sc_args = ["-nostdin", "-hide_banner", "-loglevel", "info", "-i", video.clone(), "-vf", "scdet=t=${ssn_common.fmt_fixed(scdet_thresh, 2u64)}", "-an", "-f", "null", "-"]
+    let sc_out = run_proc_ok("ffmpeg", sc_args)?
+    let cuts = parse_scdet_output(sc_out.stderr)
+    let subcut = cuts.len() > max_cuts
+    let audio = probe_audio_levels(video, meta.has_audio)
+    let start_c = probe_frame_color_stats(p_start)?
+    let warnings: Vec<str> = []
+    let qa_warnings: Vec<str> = []
+    if (aspect == "9:16" || aspect == "16:9") {
+        match check_aspect_mismatch(meta.width, meta.height, aspect) { .Some(w) => warnings.push(w), .None => {} }
+    }
+    if (subcut) { qa_warnings.push("Detected ${cuts.len()} unwanted internal scene cut(s) via scdet.") }
+    if (expect_speech && audio.is_silent) { qa_warnings.push("Expected speech but audio track is silent (mean ${ssn_common.fmt_fixed(audio.mean_db, 1u64)} dB).") }
+    if (audio.is_clipping) { qa_warnings.push("Audio clipping detected (max ${ssn_common.fmt_fixed(audio.max_db, 1u64)} dB).") }
+    let color_drift = false
+    if (ref_image.len() > 0u64) {
+        let ref_p = ssn_common.resolve_contained_file(ref_image, ws_root)?
+        let ref_c = probe_frame_color_stats(ref_p)?
+        let ld = if (start_c.yavg > ref_c.yavg) { start_c.yavg - ref_c.yavg } else { ref_c.yavg - start_c.yavg }
+        let sd = if (start_c.satavg > ref_c.satavg) { start_c.satavg - ref_c.satavg } else { ref_c.satavg - start_c.satavg }
+        if (ld > 28.0 || sd > 22.0) {
+            color_drift = true
+            qa_warnings.push("Color drift vs reference image (luma diff ${ssn_common.fmt_fixed(ld, 2u64)}, sat diff ${ssn_common.fmt_fixed(sd, 2u64)}).")
+        }
+    }
+    let registered = false
+    if (register && !subcut && warnings.len() == 0u64 && !(expect_speech && audio.is_silent)) {
+        let fp = ssn_common.fast_file_fingerprint(video)?
+        register_shot_take(dirs.story, ShotTake { shot, video: video.clone(), duration: meta.duration, has_audio: meta.has_audio, fingerprint: fp, mean_db: audio.mean_db, yavg: start_c.yavg, satavg: start_c.satavg, last_frame_png: last_png.clone() })?
+        registered = true
+    }
+    "{\"ok\":true,\"shot\":${shot},\"video\":${std.json.encode<str>(video)},\"qa_start\":${std.json.encode<str>(p_start)},\"qa_strip\":${std.json.encode<str>(p_strip)},\"last_frame_png\":${std.json.encode<str>(last_png)},\"internal_cuts_count\":${cuts.len()},\"unwanted_subcut_detected\":${subcut},\"audio_levels\":{\"n_samples\":${audio.n_samples},\"mean_db\":${ssn_common.fmt_fixed(audio.mean_db, 2u64)},\"max_db\":${ssn_common.fmt_fixed(audio.max_db, 2u64)},\"is_silent\":${audio.is_silent},\"is_clipping\":${audio.is_clipping}},\"color_drift_detected\":${color_drift},\"take_registered\":${registered},\"aspect_warnings\":${std.json.encode<Vec<str>>(warnings)},\"qa_warnings\":${std.json.encode<Vec<str>>(qa_warnings)}}"
+}

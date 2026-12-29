@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Persistent Series Vault archival, sequel STORY.md templating, and series index builder.
+namespace ssn_director
+
+@derive(std.Json, Eq, Show)
+pub struct SeriesEpisode {
+    pub episode: u64,
+    pub story_slug: str,
+    pub title: str,
+    pub summary: str,
+    pub cliffhanger: str,
+    pub episode_dir: str,
+    pub cliffhanger_last_frame: str,
+    pub final_video_archived: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SeriesData {
+    pub series_slug: str,
+    pub aspect: str,
+    pub width: u64,
+    pub height: u64,
+    pub fps: u64,
+    pub style_lock: str,
+    pub music_theme: str,
+    pub character_assets: Vec<str>,
+    pub location_assets: Vec<str>,
+    pub prop_assets: Vec<str>,
+    pub character_locks: Vec<str>,
+    pub location_locks: Vec<str>,
+    pub episodes: Vec<SeriesEpisode>,
+    pub latest_episode: u64,
+    pub latest_cliffhanger: str,
+    pub latest_last_frame: str,
+}
+
+pub struct HarvestedStory {
+    pub style_lock: str,
+    pub character_locks: Vec<str>,
+    pub location_locks: Vec<str>,
+    pub characters: Vec<(str, str)>,
+    pub locations: Vec<(str, str)>,
+    pub props: Vec<(str, str)>,
+}
+
+pub fn story_template(slug: str, aspect: str, shots: u64) -> str fails { std.Malformed } {
+    let (w, h) = aspect_dims(aspect)?
+    let lines: Vec<str> = [
+        "# STORY BIBLE: ${slug}",
+        "",
+        "- **Aspect Ratio (Locked):** `${aspect}` (`${w}x${h}`)",
+        "- **Planned Shots:** `${shots}` (aim for 5-8s each; single micro-action per shot)",
+        "- **Audio Rule:** Native dialogue/SFX only inside generated video clips (`Sound design: ... No background music.`); single instrumental underscore ducked in Stage 6.",
+        "",
+        "## STYLE_LOCK (Stage 2 & 3 still reference images ONLY; use 6-line Delta-Motion brief in Stage 4)",
+        "- Medium / Lens / Lighting / Palette: <fill before Stage 2 with concrete focal length, light direction, and surface texture>",
+        "",
+        "## CHARACTER_LOCK & LOCATION_LOCK (Stage 2 & 3 still reference images ONLY)",
+        "- Character 1: <name, age, face, hair, exact wardrobe, signature prop>",
+        "- Location 1: <room layout, landmarks, practical lighting, time of day>",
+        "",
+        "## Master Reference Paths (Stage 2)",
+        "- Character 1 Sheet: <verified path under workspace/inbox/ or workspace/media/>",
+        "- Location 1 Plate: <verified path under workspace/inbox/ or workspace/media/>",
+        "",
+        "## Causal Shot Manifest (Therefore / But)",
+        "| Shot | Dur (s) | Connector | Micro-Action & Beat | Camera / 180 Axis | Anchor Mode | Visual Bridge |",
+        "| :--- | :---: | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for i in 1..=shots {
+        let conn = if (i == 1u64) { "HOOK" } else { "THEREFORE/BUT" }
+        let mode = if (i == 1u64) { "Mode A: keyframe_cut" } else { "Mode A|B" }
+        lines.push("| S${ssn_common.pad2(i)} | 6 | ${conn} | <one action> | <framing + eyeline> | ${mode} | <bridge> |")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn build_sequel_story_template(slug: str, s: SeriesData, shots: u64) -> str {
+    let next_ep = s.latest_episode + 1u64
+    let recap = if (s.episodes.len() > 0u64) { s.episodes[s.episodes.len() - 1u64].summary.clone() } else { "<summarize prior episode>" }
+    let lines: Vec<str> = [
+        "# STORY BIBLE: ${slug} (Series `${s.series_slug}` - Episode ${ssn_common.pad2(next_ep)})",
+        "",
+        "- **Series Slug:** `${s.series_slug}` (Episode `${ssn_common.pad2(next_ep)}`)",
+        "- **Aspect Ratio (Locked from Series):** `${s.aspect}` (`${s.width}x${s.height}`)",
+        "- **Frame Rate (Locked from Series):** `${s.fps} fps`",
+        "- **Planned Shots:** `${shots}` (aim for 5-8s each; single micro-action per shot)",
+        "- **Previous Episode Recap:** ${recap}",
+        "- **Open Cliffhanger:** ${if (s.latest_cliffhanger.len() > 0u64) { s.latest_cliffhanger.clone() } else { "<none recorded>" }}",
+        "- **Match-Cut Opening Frame:** `${if (s.latest_last_frame.len() > 0u64) { s.latest_last_frame.clone() } else { "<none>" }}`",
+        "",
+        "## STYLE_LOCK (Stage 2 & 3 still reference images ONLY)",
+        if (s.style_lock.len() > 0u64) { s.style_lock.clone() } else { "- <fill before Stage 2>" },
+        "",
+        "## CHARACTER_LOCK & LOCATION_LOCK (Stage 2 & 3 still reference images ONLY)",
+    ]
+    for l in s.character_locks { lines.push(l.clone()) }
+    for l in s.location_locks { lines.push(l.clone()) }
+    lines.push("")
+    lines.push("## Master Reference Paths (Frozen Series Vault)")
+    for a in s.character_assets { lines.push(a.clone()) }
+    for a in s.location_assets { lines.push(a.clone()) }
+    for a in s.prop_assets { lines.push(a.clone()) }
+    if (s.music_theme.len() > 0u64) { lines.push("- `music_theme`: `${s.music_theme}`") }
+    lines.push("")
+    lines.push("## Causal Shot Manifest (Therefore / But)")
+    lines.push("| Shot | Dur (s) | Connector | Micro-Action & Beat | Camera / 180 Axis | Anchor Mode | Visual Bridge |")
+    lines.push("| :--- | :---: | :--- | :--- | :--- | :--- | :--- |")
+    for i in 1..=shots {
+        let conn = if (i == 1u64) { "CALLBACK" } else { "THEREFORE/BUT" }
+        let mode = if (i == 1u64 && s.latest_last_frame.len() > 0u64) { "Mode B: match_cut" } else { "Mode A|B" }
+        lines.push("| S${ssn_common.pad2(i)} | 6 | ${conn} | <one action> | <framing + eyeline> | ${mode} | <bridge> |")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn is_allowed_asset_ext(p: str) -> bool {
+    let e = ssn_common.ext_lower(p)
+    e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".webp" || e == ".mp3" || e == ".wav" || e == ".m4a" || e == ".ogg" || e == ".flac"
+}
+
+pub fn harvest_story_md(story_md_path: str, ws_root: str) -> HarvestedStory needs { std.sys.Fs } {
+    let style_lines: Vec<str> = []
+    let char_locks: Vec<str> = []
+    let loc_locks: Vec<str> = []
+    let chars: Vec<(str, str)> = []
+    let locs: Vec<(str, str)> = []
+    let props: Vec<(str, str)> = []
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(story_md_path)
+    let raw = match raw_opt {
+        .Some(t) => t,
+        .None => return HarvestedStory { style_lock: "", character_locks: char_locks, location_locks: loc_locks, characters: chars, locations: locs, props },
+    }
+    let section = ""
+    for raw_line in raw.lines() {
+        let line = raw_line.trim()
+        if (line.starts_with("## ")) {
+            let hdr = std.text.ascii_lower_str(line[3..line.len()].clone())
+            if (hdr.contains("style_lock")) { section = "style" }
+            else if (hdr.contains("character_lock") || hdr.contains("location_lock")) { section = "locks" }
+            else if (hdr.contains("master reference") || hdr.contains("master asset")) { section = "assets" }
+            else { section = "" }
+            continue
+        }
+        if (line.len() == 0u64 || line == "---") { continue }
+        if (section == "style" && !line.starts_with("<") && !std.text.ascii_lower_str(line).contains("<fill")) {
+            let cleaned = if (line.starts_with("- ")) { line[2..line.len()].clone().trim() } else { line.clone() }
+            style_lines.push(cleaned)
+        } else if (section == "locks" && line.starts_with("-") && !line.contains("<")) {
+            let low = std.text.ascii_lower_str(line)
+            if (low.contains("loc_") || low.contains("location")) { loc_locks.push(line.clone()) }
+            else { char_locks.push(line.clone()) }
+        } else if (section == "assets" && line.starts_with("-") && !line.contains("<") && line.contains(":")) {
+            let colon = ssn_common.find_opt(line, ":", 0u64) ?? continue
+            let lhs = line[1..colon].clone().replace("`", "").replace("*", "").trim()
+            let rhs = line[(colon + 1u64)..line.len()].clone().replace("`", "").trim()
+            let token = rhs.replace("\"", "").replace("'", "")
+            if (!is_allowed_asset_ext(token)) { continue }
+            let cand = if (ssn_common.is_absolute_path(token)) { token.clone() } else { std.path.join(ws_root, token) }
+            let key = match try ssn_common.sanitize_asset_key(lhs) { .Ok(k) => k, .Err(_) => continue }
+            let up = std.text.ascii_lower_str(lhs)
+            if (up.starts_with("loc_") || up.contains("location") || up.contains("plate")) { locs.push((key, cand)) }
+            else if (up.starts_with("prop_") || up.contains("prop")) { props.push((key, cand)) }
+            else { chars.push((key, cand)) }
+        }
+    }
+    HarvestedStory { style_lock: std.text.join(style_lines, " "), character_locks: char_locks, location_locks: loc_locks, characters: chars, locations: locs, props }
+}
+
+pub fn load_series(ws_root: str, series_slug: str) -> SeriesData needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let _ = ssn_common.validate_slug(series_slug)?
+    let s_dir = std.path.join(std.path.join(std.path.join(ws_root, "out"), "series"), series_slug)
+    ssn_common.check_no_symlink_components(ws_root, s_dir)?
+    let raw = std.sys.Fs.read_text(std.path.join(s_dir, "series.json"))?
+    std.json.decode<SeriesData>(raw)?
+}
+
+pub fn list_series_json(ws_root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s_root = std.path.join(std.path.join(ws_root, "out"), "series")
+    let exists = match try std.sys.Fs.exists(s_root) { .Ok(b) => b, .Err(_) => false }
+    if (!exists) {
+        return "{\"ok\":true,\"series_root\":\"${s_root}\",\"count\":0,\"series\":[]}"
+    }
+    ssn_common.check_no_symlink_components(ws_root, s_root)?
+    let entries = std.sys.Fs.list(s_root)?
+    let items: Vec<str> = []
+    for e in entries {
+        if (!(e.kind is .Dir)) { continue }
+        let s_opt: Option<SeriesData> = try load_series(ws_root, e.name)
+        let s = s_opt ?? continue
+        items.push("{\"series_slug\":\"${s.series_slug}\",\"aspect\":\"${s.aspect}\",\"fps\":${s.fps},\"episode_count\":${s.episodes.len()},\"latest_episode\":${s.latest_episode},\"latest_cliffhanger\":${std.json.encode<str>(s.latest_cliffhanger)}}")
+    }
+    "{\"ok\":true,\"series_root\":\"${s_root}\",\"count\":${items.len()},\"series\":[${std.text.join(items, ",")}]}"
+}
+
+pub fn render_series_bible(s: SeriesData) -> str {
+    let lines: Vec<str> = [
+        "# SERIES BIBLE: ${s.series_slug}",
+        "",
+        "- **Aspect Ratio (Locked):** `${s.aspect}` (`${s.width}x${s.height}`)",
+        "- **Frame Rate (Locked):** `${s.fps} fps`",
+        "- **Archived Episodes:** `${s.episodes.len()}`",
+        "- **Latest Cliffhanger:** ${if (s.latest_cliffhanger.len() > 0u64) { s.latest_cliffhanger.clone() } else { "none recorded" }}",
+        "- **Latest Last Frame:** `${if (s.latest_last_frame.len() > 0u64) { s.latest_last_frame.clone() } else { "none" }}`",
+        "",
+        "## STYLE_LOCK",
+        if (s.style_lock.len() > 0u64) { s.style_lock.clone() } else { "- <not yet recorded>" },
+        "",
+        "## Frozen Master Assets",
+    ]
+    for a in s.character_assets { lines.push(a.clone()) }
+    for a in s.location_assets { lines.push(a.clone()) }
+    for a in s.prop_assets { lines.push(a.clone()) }
+    if (s.music_theme.len() > 0u64) { lines.push("- `music_theme`: `${s.music_theme}`") }
+    lines.push("")
+    lines.push("## Episode Chronicle")
+    lines.push("| Ep | Slug | Title | Summary | Cliffhanger |")
+    lines.push("| :---: | :--- | :--- | :--- | :--- |")
+    for ep in s.episodes {
+        lines.push("| ${ssn_common.pad2(ep.episode)} | `${ep.story_slug}` | ${ep.title} | ${ep.summary} | ${ep.cliffhanger} |")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn rebuild_series_index(ws_root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s_root = std.path.join(std.path.join(ws_root, "out"), "series")
+    ssn_common.ensure_dir_all(s_root)?
+    let entries = std.sys.Fs.list(s_root)?
+    let rows: Vec<str> = []
+    for e in entries {
+        if (!(e.kind is .Dir)) { continue }
+        let s_opt: Option<SeriesData> = try load_series(ws_root, e.name)
+        let s = s_opt ?? continue
+        rows.push("| `${s.series_slug}` | `${s.aspect}` | ${s.episodes.len()} | ${s.character_assets.len()} | ${s.location_assets.len()} | ${s.latest_cliffhanger.replace("|", "/")} |")
+    }
+    let body = if (rows.len() > 0u64) { std.text.join(rows, "\n") } else { "| *(empty)* | - | 0 | 0 | 0 | - |" }
+    let idx = std.path.join(s_root, "INDEX.md")
+    let md = "# SERIES VAULT INDEX\n\n| Series Slug | Aspect | Episodes | Characters | Locations | Latest Cliffhanger |\n| :--- | :---: | :---: | :---: | :---: | :--- |\n${body}\n"
+    ssn_common.atomic_write_text(idx, md)?
+    idx
+}
+
+pub fn find_latest_last_frame(story_dir: str) -> str needs { std.sys.Fs } {
+    let fdir = std.path.join(story_dir, "frames")
+    let entries = match try std.sys.Fs.list(fdir) { .Ok(es) => es, .Err(_) => return "" }
+    let best_idx: u64 = 0u64
+    let best_path = ""
+    for e in entries {
+        if (!(e.kind is .File)) { continue }
+        if (e.name.starts_with("shot") && e.name.ends_with("_last_frame.png") && e.name.len() == 21u64) {
+            let num = ssn_common.parse_u64_prefix(e.name[4..6]) ?? continue
+            if (num >= best_idx) {
+                best_idx = num
+                best_path = std.path.join(fdir, e.name)
+            }
+        }
+    }
+    best_path
+}

@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Pure-Blood governance verifier enforcing zero legacy files, hygiene, caps, skills, agents, and links.
+namespace ssn_blueprint
+
+priv fn is_text_ext(rel: str) -> bool {
+    let ext = ssn_common.ext_lower(rel)
+    if (ext == ".blood" || ext == ".md" || ext == ".mdc" || ext == ".json" || ext == ".yml" || ext == ".yaml" || ext == ".toml" || ext == ".sh" || ext == ".ps1" || ext == ".example" || ext == ".txt") { return true }
+    let base = std.text.ascii_lower_str(ssn_common.basename(rel))
+    base == "license" || base == ".gitignore" || base == ".blood-version" || base == ".env.example"
+}
+
+priv fn check_md_links(root: str, rel: str, content: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let parent = match try std.path.parent(std.path.join(root, rel)) { .Ok(p) => p, .Err(_) => root.clone() }
+    let in_fence = false
+    for line in content.lines() {
+        let t = line.trim()
+        if (t.starts_with("```") || t.starts_with("~~~")) { in_fence = !in_fence; continue }
+        if (in_fence) { continue }
+        let pos: u64 = 0u64
+        while (pos < line.len()) {
+            let open = ssn_common.find_opt(line, "](", pos) ?? break
+            let close = ssn_common.find_opt(line, ")", open + 2u64) ?? break
+            let target_raw = line[(open + 2u64)..close].trim()
+            pos = close + 1u64
+            if (target_raw.len() == 0u64 || target_raw.starts_with("#") || target_raw.starts_with("http://") || target_raw.starts_with("https://") || target_raw.starts_with("mailto:") || target_raw.starts_with("file://")) { continue }
+            let hash = ssn_common.find_opt(target_raw, "#", 0u64) ?? target_raw.len()
+            let clean = target_raw[0u64..hash].trim()
+            if (clean.len() == 0u64 || clean.contains("<") || clean.contains("*")) { continue }
+            let full = std.path.normalize(std.path.join(parent, clean))
+            if (!exists_bool(full)) {
+                errors.push("${rel}: broken relative Markdown link -> ${clean}")
+            }
+        }
+    }
+}
+
+priv fn check_json_config(root: str, rel: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let raw = read_text_opt(std.path.join(root, rel)) ?? {
+        errors.push("missing config file: ${rel}")
+        return
+    }
+    for dup in ssn_common.validate_json_no_duplicates(raw, rel) { errors.push(dup.clone()) }
+    let low = std.text.ascii_lower_str(raw)
+    if (low.contains("npx -y") || low.contains("@latest")) {
+        errors.push("${rel}: forbidden dynamic package download (npx -y / @latest)")
+    }
+    if (rel == ".agents/hooks.json" && !raw.contains(".blood-bin/ssn-hooks")) {
+        errors.push("${rel}: must invoke .blood-bin/ssn-hooks")
+    }
+    if ((rel == ".mcp.json" || rel == ".cursor/mcp.json" || rel == ".vscode/mcp.json" || rel == "opencode.json") && !raw.contains(".blood-bin/ssn-memory-mcp")) {
+        errors.push("${rel}: must invoke .blood-bin/ssn-memory-mcp")
+    }
+}
+
+pub fn cmd_verify(root: str) -> (bool, str) needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let walk = walk_repo_files(root)
+    for sl in walk.symlinks { errors.push("symlink forbidden: ${sl}") }
+
+    let skill_count: u64 = 0u64
+    let agent_count: u64 = 0u64
+    let blood_count: u64 = 0u64
+    for rel in walk.files {
+        if (is_legacy_forbidden_file(rel)) {
+            errors.push("legacy non-Blood file forbidden: ${rel}")
+            continue
+        }
+        if (!is_text_ext(rel)) { continue }
+        let full = std.path.join(root, rel)
+        let raw = read_text_opt(full) ?? {
+            errors.push("invalid UTF-8 text file: ${rel}")
+            continue
+        }
+        if (raw.contains("\r")) { errors.push("${rel}: CRLF line endings forbidden (use LF)") }
+        let is_md = rel.ends_with(".md") || rel.ends_with(".mdc")
+        let is_blood = rel.ends_with(".blood")
+        let is_code = is_blood || rel.ends_with(".sh") || rel.ends_with(".ps1")
+        let rep = ssn_common.scan_text_hygiene(raw, is_md, is_code, 300u64)
+        for e in rep.errors { errors.push("${rel}: ${e}") }
+        if (ssn_common.contains_em_dash(raw)) { errors.push("${rel}: forbidden U+2014 em dash") }
+        if (rel != "packages/ssn_common/src/hygiene.blood" && rel != "packages/ssn_blueprint/src/verify_cmd.blood") {
+            match ssn_common.has_internal_token(raw) {
+                .Some(tok) => errors.push("${rel}: forbidden internal token (${tok})"),
+                .None => {}
+            }
+        }
+        if (is_blood) {
+            blood_count = blood_count + 1u64
+            let lines = raw.lines().len()
+            if (lines > 300u64) { errors.push("${rel}: exceeds 300-line Blood cap (${lines} lines)") }
+        }
+        if (is_md) { check_md_links(root, rel, raw, mut errors) }
+        if (rel.starts_with(".agents/agents/ssn-") && rel.ends_with(".md")) {
+            agent_count = agent_count + 1u64
+            let fm = ssn_common.parse_frontmatter_strict(raw)
+            if (!fm.ok) { errors.push("${rel}: invalid agent frontmatter") }
+        }
+        if (rel.starts_with(".agents/skills/ssn-") && rel.ends_with("/SKILL.md")) {
+            skill_count = skill_count + 1u64
+            let fm = ssn_common.parse_frontmatter_strict(raw)
+            if (!fm.ok) { errors.push("${rel}: invalid SKILL.md frontmatter") }
+            let lic_p = std.path.join(std.path.join(root, rel[0u64..(rel.len() - 9u64)].clone()), "LICENSE")
+            let lic = read_text_opt(lic_p) ?? ""
+            if (!lic.contains("MIT") || !lic.contains("SolidStateNetwork")) {
+                errors.push("${rel}: missing MIT LICENSE with Copyright SolidStateNetwork")
+            }
+        }
+        if (rel.starts_with(".ai/06-")) {
+            for e in validate_role_file(rel, raw, rel == ".ai/06-roe-scope.md") { errors.push(e.clone()) }
+        }
+    }
+    if (skill_count < 6u64) { errors.push("expected >= 6 bundled ssn-* skills, found ${skill_count}") }
+    if (agent_count < 11u64) { errors.push("expected >= 11 bundled ssn-* agents, found ${agent_count}") }
+    for cfg in [".agents/hooks.json", ".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json", "opencode.json"] {
+        check_json_config(root, cfg, mut errors)
+    }
+    let state_raw = read_text_opt(std.path.join(root, INSTALL_STATE_REL))
+    match state_raw {
+        .Some(sr) => {
+            let st_opt: Option<InstallState> = try std.json.decode<InstallState>(sr)
+            match st_opt {
+                .Some(st) => {
+                    for f in st.files {
+                        let cur = read_text_opt(std.path.join(root, f.path)) ?? {
+                            errors.push("install-state missing file: ${f.path}")
+                            continue
+                        }
+                        if (sha256_text(cur) != f.sha256) { errors.push("install-state drift: ${f.path}") }
+                    }
+                },
+                .None => errors.push("malformed .agents/install-state.json"),
+            }
+        },
+        .None => {}
+    }
+    let (_, ci_json) = cmd_audit_deps_ci(root, true)
+    if (!ci_json.contains("\"ok\":true")) { errors.push("audit-deps-ci failed: ${ci_json}") }
+    let ok = errors.len() == 0u64
+    (ok, "{\"ok\":${ok},\"bloodFiles\":${blood_count},\"skills\":${skill_count},\"agents\":${agent_count},\"errors\":${json_str_list(errors.view_of())}}")
+}

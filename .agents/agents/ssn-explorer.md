@@ -46,12 +46,12 @@ Return a compact structured report under 60 lines:
 ## Reconnaissance Summary: <Target Area>
 
 ### Entrypoints & Public Interfaces
-- `<path>:<line>` — <exported symbol or trigger and input/output contract>
+- `<path>:<line>` - <exported symbol or trigger and input/output contract>
 
 ### Call & Data Flow
-1. `<path>:<line>` — <validation / boundary step>
-2. `<path>:<line>` — <core domain or state transition>
-3. `<path>:<line>` — <persistence, output, or error path>
+1. `<path>:<line>` - <validation / boundary step>
+2. `<path>:<line>` - <core domain or state transition>
+3. `<path>:<line>` - <persistence, output, or error path>
 
 ### Constraints & Test Anchors
 - Governance / Protected Paths: <matching rules from AGENTS.md or .ai/02-blackbox-rules.md>

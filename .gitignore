@@ -13,11 +13,9 @@ desktop.ini
 !.vscode/extensions.json
 !.vscode/mcp.json
 
-# Python & Node Caches and Artifacts
-__pycache__/
-*.pyc
-.venv/
-node_modules/
+# Blood Caches and Local Binaries
+.blood-bin/
+.blood-cache/
 dist/
 build/
 shots/

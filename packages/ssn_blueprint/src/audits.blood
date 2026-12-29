@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Tarjan SCC seam audit and Blood dependency/CI security audit.
+namespace ssn_blueprint
+
+priv fn parse_pkg_deps(raw: str) -> (Vec<str>, Vec<str>) {
+    let caps: Vec<str> = []
+    let deps: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if (t.starts_with("caps:")) {
+            let lb = ssn_common.find_opt(t, "[", 0u64) ?? continue
+            let rb = ssn_common.find_opt(t, "]", lb) ?? t.len()
+            let inner = t[(lb + 1u64)..rb].clone()
+            for part in inner.split(",") {
+                let c = part.trim()
+                if (c.len() > 0u64) { caps.push(c) }
+            }
+        } else if (t.contains("Dep(")) {
+            let q1 = ssn_common.find_opt(t, "\"", 0u64) ?? continue
+            let q2 = ssn_common.find_opt(t, "\"", q1 + 1u64) ?? continue
+            deps.push(t[(q1 + 1u64)..q2].clone())
+        }
+    }
+    (caps, deps)
+}
+
+priv fn tarjan_dfs(u: u64, adj: [Vec<u64>], index: u64, mut idx: Vec<i64>, mut low: Vec<i64>, mut stack: Vec<u64>, mut on_stk: Vec<bool>, mut cycles: Vec<Vec<u64>>) -> u64 {
+    idx[u] = index.to_i64()
+    low[u] = index.to_i64()
+    let next_idx = index + 1u64
+    stack.push(u)
+    on_stk[u] = true
+    for v in adj[u] {
+        if (idx[v] == -1i64) {
+            next_idx = tarjan_dfs(v, adj, next_idx, mut idx, mut low, mut stack, mut on_stk, mut cycles)
+            if (low[v] < low[u]) { low[u] = low[v] }
+        } else if (on_stk[v] && idx[v] < low[u]) {
+            low[u] = idx[v]
+        }
+    }
+    if (low[u] == idx[u]) {
+        let comp: Vec<u64> = []
+        while (true) {
+            let w = stack.pop() ?? break
+            on_stk[w] = false
+            comp.push(w)
+            if (w == u) { break }
+        }
+        if (comp.len() > 1u64) { cycles.push(move comp) }
+    }
+    next_idx
+}
+
+pub fn find_scc_cycles(names: [str], edges: [(u64, u64)]) -> Vec<str> {
+    let n = names.len()
+    let adj: Vec<Vec<u64>> = []
+    for _ in 0..n { adj.push([]) }
+    for pair in edges {
+        let (u, v) = pair
+        if (u < n && v < n) { adj[u].push(v) }
+    }
+    let idx: Vec<i64> = Vec.filled(n, -1i64)
+    let low: Vec<i64> = Vec.filled(n, 0i64)
+    let on_stk: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = []
+    let cycles: Vec<Vec<u64>> = []
+    let counter: u64 = 0u64
+    for u in 0..n {
+        if (idx[u] == -1i64) {
+            counter = tarjan_dfs(u, adj.view_of(), counter, mut idx, mut low, mut stack, mut on_stk, mut cycles)
+        }
+    }
+    let out: Vec<str> = []
+    for comp in cycles {
+        let labels: Vec<str> = []
+        for id in comp { labels.push(names[id].clone()) }
+        out.push(std.text.join(labels, " -> "))
+    }
+    out
+}
+
+pub fn cmd_seam_audit(root: str, strict: bool) -> (bool, str) needs { std.sys.Fs } {
+    let pkg_names = ["ssn_common", "ssn_director", "ssn_blueprint", "ssn_hooks", "ssn_memory_mcp", "ssn_canvas"]
+    let edges: Vec<(u64, u64)> = []
+    let findings: Vec<str> = []
+    for i in 0..pkg_names.len() {
+        let pname = pkg_names[i]
+        let mf = std.path.join(std.path.join(std.path.join(root, "packages"), pname), "package.blood")
+        let raw = read_text_opt(mf) ?? {
+            findings.push("missing package manifest: packages/${pname}/package.blood")
+            continue
+        }
+        let (caps, deps) = parse_pkg_deps(raw)
+        if (caps.len() == 0u64) { findings.push("packages/${pname}/package.blood declares empty caps") }
+        if (pname == "ssn_common") {
+            for c in caps {
+                if (c == ".Process" || c == ".Net") { findings.push("ssn_common must not declare ${c} capability") }
+            }
+        }
+        if (pname == "ssn_director" || pname == "ssn_hooks" || pname == "ssn_memory_mcp" || pname == "ssn_blueprint") {
+            for c in caps {
+                if (c == ".Net") { findings.push("${pname} must not declare .Net capability") }
+            }
+        }
+        for d in deps {
+            for j in 0..pkg_names.len() {
+                if (pkg_names[j] == d) { edges.push((i, j)) }
+            }
+        }
+    }
+    let cycles = find_scc_cycles(pkg_names, edges.view_of())
+    for cyc in cycles { findings.push("circular package dependency: ${cyc}") }
+    let ok = !strict || findings.len() == 0u64
+    (ok, "{\"ok\":${ok},\"packages\":${pkg_names.len()},\"cycles\":${json_str_list(cycles.view_of())},\"findings\":${json_str_list(findings.view_of())}}")
+}
+
+pub fn cmd_audit_deps_ci(root: str, strict: bool) -> (bool, str) needs { std.sys.Fs } {
+    let findings: Vec<str> = []
+    let bv_path = std.path.join(root, ".blood-version")
+    match read_text_opt(bv_path) {
+        .Some(txt) => {
+            let has_ver = false
+            let sha_count: u64 = 0u64
+            for line in txt.lines() {
+                let t = line.trim()
+                if (t.starts_with("BLOOD_VERSION=")) { has_ver = true }
+                else if (t.starts_with("SHA256_")) {
+                    let eq = ssn_common.find_opt(t, "=", 0u64) ?? continue
+                    let dig = t[(eq + 1u64)..t.len()].trim()
+                    if (!is_hex64(dig)) { findings.push(".blood-version invalid SHA-256: ${t}") }
+                    else { sha_count = sha_count + 1u64 }
+                }
+            }
+            if (!has_ver || sha_count < 4u64) { findings.push(".blood-version must pin BLOOD_VERSION and 4 platform SHA-256 digests") }
+        },
+        .None => findings.push("missing .blood-version"),
+    }
+    let pkg_names = ["ssn_common", "ssn_director", "ssn_blueprint", "ssn_hooks", "ssn_memory_mcp", "ssn_canvas"]
+    for pname in pkg_names {
+        let mf = std.path.join(std.path.join(std.path.join(root, "packages"), pname), "package.blood")
+        let raw = read_text_opt(mf) ?? continue
+        let low = std.text.ascii_lower_str(raw)
+        if (low.contains("\"tls\"") || low.contains("http.tls")) {
+            findings.push("packages/${pname}/package.blood references banned unaudited tls dependency")
+        }
+        if (!raw.contains("caps:")) {
+            findings.push("packages/${pname}/package.blood missing explicit caps ceiling")
+        }
+    }
+    let wf_dir = std.path.join(std.path.join(root, ".github"), "workflows")
+    let entries = match try std.sys.Fs.list(wf_dir) { .Ok(es) => es, .Err(_) => [] }
+    for e in entries {
+        if (!e.name.ends_with(".yml") && !e.name.ends_with(".yaml")) { continue }
+        let raw = read_text_opt(std.path.join(wf_dir, e.name)) ?? continue
+        if (!raw.contains("permissions:")) { findings.push(".github/workflows/${e.name}: missing explicit permissions:") }
+        let is_prt = raw.contains("pull_request_target")
+        if (is_prt && raw.contains("pull_request.head.sha")) {
+            findings.push(".github/workflows/${e.name}: unsafe pull_request_target checkout of head SHA")
+        }
+        for line in raw.lines() {
+            let t = line.trim()
+            if (t.starts_with("uses:") || t.starts_with("- uses:")) {
+                let at = ssn_common.find_opt(t, "@", 0u64) ?? {
+                    findings.push(".github/workflows/${e.name}: unpinned action ${t}")
+                    continue
+                }
+                let rest = t[(at + 1u64)..t.len()].trim()
+                let sp = ssn_common.find_opt(rest, " ", 0u64) ?? rest.len()
+                let ref_s = rest[0u64..sp].trim()
+                if (!is_hex40(ref_s)) { findings.push(".github/workflows/${e.name}: action not pinned to 40-hex SHA: ${t}") }
+            }
+        }
+    }
+    let ok = !strict || findings.len() == 0u64
+    (ok, "{\"ok\":${ok},\"findings\":${json_str_list(findings.view_of())}}")
+}

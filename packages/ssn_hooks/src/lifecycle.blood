@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// SessionStart context injection and Stop hygiene scan lifecycle hooks.
+namespace ssn_hooks
+
+priv fn is_code_ext(ext: str) -> bool {
+    ext == ".blood" || ext == ".sh" || ext == ".ps1" || ext == ".json" || ext == ".yml" || ext == ".yaml" || ext == ".toml"
+}
+
+pub fn handle_session_start(root: str, max_chars: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    if (max_chars == 0u64) { return "" }
+    let db_path = std.path.join(std.path.join(std.path.join(root, ".ai"), ".local"), "memory.sqlite")
+    let exists = match try std.sys.Fs.exists(db_path) { .Ok(b) => b, .Err(_) => false }
+    if (!exists) { return "" }
+    let bin = std.path.join(std.path.join(root, ".blood-bin"), "ssn-memory-mcp")
+    let bin_exists = match try std.sys.Fs.exists(bin) { .Ok(b) => b, .Err(_) => false }
+    if (!bin_exists) { return "" }
+    let cmd = std.sys.Command {
+        program: bin,
+        args: ["--session-context", "--root", root.clone(), "--max-chars", "${max_chars}"],
+        cwd: root.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 3_000_000_000u64,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let out = match out_opt {
+        .Some(o) => o,
+        .None => return "",
+    }
+    out.stdout.trim()
+}
+
+pub fn handle_stop(ev: HookEvent, rt: HookRuntime, root: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    if (!is_hook_active("stop:hygiene-scan", rt, true)) { return (false, "") }
+    if (ev.stop_loop_active) { return (false, "") }
+    let cmd = std.sys.Command {
+        program: "git",
+        args: ["status", "--porcelain"],
+        cwd: root.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 4_000_000_000u64,
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let out = match out_opt {
+        .Some(o) => o,
+        .None => return (false, ""),
+    }
+    if (out.stdout.trim().len() == 0u64) { return (false, "") }
+    let findings: Vec<str> = []
+    for line in out.stdout.lines() {
+        if (line.len() < 4u64) { continue }
+        let status = line[0u64..2u64]
+        if (status.contains("D")) { continue }
+        let raw_rel = line[3u64..line.len()].trim()
+        let arrow = ssn_common.find_opt(raw_rel, " -> ", 0u64)
+        let picked = match arrow {
+            .Some(idx) => raw_rel[(idx + 4u64)..raw_rel.len()].clone(),
+            .None => raw_rel,
+        }
+        let rel = picked.replace("\"", "").replace("\\", "/")
+        if (rel.len() == 0u64 || rel.starts_with(".ai/.local/") || rel.starts_with(".git/") || rel == ".env" || rel.starts_with(".env.")) { continue }
+        let full = std.path.normalize(std.path.join(root, rel))
+        let st = match try std.sys.Fs.lstat(full) { .Ok(s) => s, .Err(_) => continue }
+        if (st.kind is .Symlink || !(st.kind is .File) || st.len > 524_288u64) { continue }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let content = raw_opt ?? continue
+        let ext = ssn_common.ext_lower(rel)
+        let is_md = ext == ".md" || ext == ".mdx"
+        let rep = ssn_common.scan_text_hygiene(content, is_md, is_code_ext(ext), 300u64)
+        for err in rep.errors {
+            findings.push("${rel}: ${err}")
+            if (findings.len() >= 8u64) { break }
+        }
+        if (findings.len() >= 8u64) { break }
+    }
+    if (findings.len() == 0u64) { return (false, "") }
+    let shown: Vec<str> = []
+    let cap = if (findings.len() < 5u64) { findings.len() } else { 5u64 }
+    for i in 0..cap { shown.push(findings[i].clone()) }
+    (true, "SSN Stop hygiene check flagged modified files: ${std.text.join(shown, "; ")}")
+}

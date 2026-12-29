@@ -11,40 +11,39 @@ permissions:
 
 jobs:
   verify:
-    name: Governance, FFmpeg Doctor & Integration Suite
+    name: Pure Blood Build, Governance, FFmpeg Doctor & Integration Suite
     runs-on: ubuntu-latest
+    env:
+      BLOOD_CPU: generic
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
+      - name: Install clang, FFmpeg, and typography fonts
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang ffmpeg fonts-liberation2 fonts-freefont-ttf
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-
-      - name: Install FFmpeg and typography fonts
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-liberation2 fonts-freefont-ttf
-
-      - name: Run Blueprint v3 & Director Governance Gates
+      - name: Bootstrap Blood v0.0.26 and build native binaries
         run: |
-          node verify-governance.mjs
-          python3 -B scripts/verify_blueprint.py
-          node .agents/skills/ssn-dev/scripts/arch-seam-audit.mjs --strict
-          node .agents/skills/ssn-dev/scripts/eval-routing.mjs
-          node .agents/skills/ssn-security/scripts/audit-deps-ci.mjs --strict
+          ./scripts/bootstrap-blood.sh
+          echo "$HOME/.local/blood/0.0.26" >> "$GITHUB_PATH"
 
-      - name: Verify Node & FFmpeg Toolchain Doctors
+      - name: Verify Zero Legacy Files (100% Pure Blood)
         run: |
-          node init-project.mjs --doctor
-          python3 -B scripts/init_project.py --doctor
+          found=$(find . -path ./.git -prune -o \( -name '*.py' -o -name '*.rs' -o -name '*.mjs' -o -name '*.js' -o -name '*.cjs' -o -name '*.ts' -o -name 'Cargo.toml' -o -name 'pyproject.toml' -o -name 'package.json' \) -print)
+          if [ -n "$found" ]; then echo "Forbidden legacy files found:"; echo "$found"; exit 1; fi
 
-      - name: Run Node Governance, Hook, Memory & Skill Tests
-        run: node --test tests/*.test.mjs
+      - name: Check and lint Blood workspace
+        run: |
+          blood check
+          blood lint
 
-      - name: Run Python Unit & FFmpeg Mastering Integration Suite
-        run: python3 -B -m unittest discover -s tests -p "test_*.py" -v
+      - name: Run Blood governance, seam, routing, and security gates
+        run: |
+          .blood-bin/ssn-blueprint doctor --json
+          .blood-bin/ssn-blueprint verify
+          .blood-bin/ssn-blueprint seam-audit --strict
+          .blood-bin/ssn-blueprint eval-routing
+          .blood-bin/ssn-blueprint audit-deps-ci --strict
+
+      - name: Run Blood unit, property, and live FFmpeg integration tests
+        run: blood test --all-reaching --timeout='ssn_director.end-to-end FFmpeg/libass mastering pipeline with cache hit and share copy=90'

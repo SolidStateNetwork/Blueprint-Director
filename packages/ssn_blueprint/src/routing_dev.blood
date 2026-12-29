@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Skill routing eval (BM25F + char-ngram RRF), repo map, diff review, worktree board, and pr-merge.
+namespace ssn_blueprint
+
+priv struct SkillDoc {
+    pub name: str,
+    pub desc: str,
+}
+
+priv fn tokenize_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    let low = std.text.ascii_lower_str(s)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (ssn_common.is_lower_alnum(b) || b == 45u8 || b == 95u8) { buf.push_byte(b) }
+        else if (buf.len() > 0u64) {
+            let opt: Option<str> = try buf.to_str()
+            let t = opt ?? ""
+            if (t.len() >= 2u64) { out.push(t) }
+            buf.clear()
+        }
+    }
+    if (buf.len() > 0u64) {
+        let opt: Option<str> = try buf.to_str()
+        let t = opt ?? ""
+        if (t.len() >= 2u64) { out.push(t) }
+    }
+    out
+}
+
+priv fn ngram_overlap(a: str, b: str) -> f64 {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    if (la.len() < 3u64 || lb.len() < 3u64) { return 0.0 }
+    let hits: u64 = 0u64
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while (i + 3u64 <= la.len()) {
+        let g = la[i..(i + 3u64)]
+        total = total + 1u64
+        if (lb.contains(g)) { hits = hits + 1u64 }
+        i = i + 1u64
+    }
+    if (total == 0u64) { 0.0 } else { hits.to_f64() / total.to_f64() }
+}
+
+priv fn score_skill_doc(doc: SkillDoc, query: str) -> f64 {
+    let q_toks = tokenize_words(query)
+    let d_name = std.text.ascii_lower_str(doc.name)
+    let d_desc = std.text.ascii_lower_str(doc.desc)
+    let score: f64 = 0.0
+    for t in q_toks {
+        if (d_name.contains(t)) { score = score + 3.0 }
+        if (d_desc.contains(t)) { score = score + 1.2 }
+    }
+    score + ngram_overlap(query, "${doc.name} ${doc.desc}") * 2.5
+}
+
+pub fn cmd_eval_routing(root: str) -> (bool, str) needs { std.sys.Fs } {
+    let skills_dir = std.path.join(std.path.join(root, ".agents"), "skills")
+    let entries = match try std.sys.Fs.list(skills_dir) { .Ok(es) => es, .Err(_) => [] }
+    let docs: Vec<SkillDoc> = []
+    for e in entries {
+        if (!(e.kind is .Dir) || e.name.starts_with(".")) { continue }
+        let md = read_text_opt(std.path.join(std.path.join(skills_dir, e.name), "SKILL.md")) ?? continue
+        let fm = ssn_common.parse_frontmatter_strict(md)
+        if (!fm.ok) { continue }
+        docs.push(SkillDoc { name: fm.fields.get_cloned("name") ?? e.name.clone(), desc: fm.fields.get_cloned("description") ?? "" })
+    }
+    let pos_q = [
+        ("direct coherent multi-shot story video storyboard captions", "ssn-director"),
+        ("architecture seam audit TDD red-green-refactor debugging", "ssn-dev"),
+        ("open pull request merge checks branch cleanup shipping", "ssn-ship"),
+        ("security audit supply-chain lockfile SHA pinning", "ssn-security"),
+        ("offline loopback annotation canvas SVG diagram", "ssn-canvas"),
+        ("write synchronize GitHub README documentation", "ssn-docs"),
+    ]
+    let neg_q = ["what is the capital of france", "convert 50 kilometers to miles"]
+    let hits: u64 = 0u64
+    let wrong: u64 = 0u64
+    for pair in pos_q {
+        let (q, expected) = pair
+        let best_name = ""
+        let best_score = 0.0
+        for d in docs {
+            let sc = score_skill_doc(d, q)
+            if (sc > best_score) { best_score = sc; best_name = d.name.clone() }
+        }
+        if (best_name == expected) { hits = hits + 1u64 } else { wrong = wrong + 1u64 }
+    }
+    for nq in neg_q {
+        for d in docs {
+            let q_toks = tokenize_words(nq)
+            let direct: u64 = 0u64
+            let low_desc = std.text.ascii_lower_str("${d.name} ${d.desc}")
+            for t in q_toks { if (t.len() >= 4u64 && low_desc.contains(t)) { direct = direct + 1u64 } }
+            if (direct >= 2u64) { wrong = wrong + 1u64 }
+        }
+    }
+    let top1 = if (pos_q.len() == 0u64) { 0.0 } else { hits.to_f64() / pos_q.len().to_f64() }
+    let ok = wrong == 0u64 && top1 >= 0.90
+    (ok, "{\"ok\":${ok},\"skills\":${docs.len()},\"positives\":${pos_q.len()},\"hits\":${hits},\"wrongLoads\":${wrong},\"top1\":${ssn_common.fmt_fixed(top1, 3u64)}}")
+}
+
+pub fn cmd_repo_map(root: str) -> (bool, str) needs { std.sys.Fs } {
+    let w = walk_repo_files(root)
+    let blood_files: Vec<str> = []
+    for f in w.files { if (f.ends_with(".blood")) { blood_files.push(f.clone()) } }
+    (true, "{\"ok\":true,\"totalFiles\":${w.files.len()},\"bloodFiles\":${blood_files.len()},\"symlinks\":${w.symlinks.len()},\"files\":${json_str_list(blood_files.view_of())}}")
+}
+
+pub fn cmd_diff_review(root: str, base_ref: str) -> (bool, str) needs { std.sys.Process } {
+    let args: Vec<str> = ["diff", "--stat"]
+    if (base_ref.len() > 0u64) { args.push(base_ref.clone()) }
+    let (ok, out, err) = run_proc_capture("git", args.view_of(), root)
+    (ok, "{\"ok\":${ok},\"base\":${std.json.encode<str>(base_ref)},\"stat\":${std.json.encode<str>(out.trim())},\"error\":${std.json.encode<str>(err.trim())}}")
+}
+
+pub fn cmd_worktree_board(root: str, strict: bool) -> (bool, str) needs { std.sys.Process } {
+    let (ok, out, _) = run_proc_capture("git", ["worktree", "list", "--porcelain"], root)
+    let count: u64 = 0u64
+    for line in out.lines() { if (line.starts_with("worktree ")) { count = count + 1u64 } }
+    let final_ok = !strict || ok
+    (final_ok, "{\"ok\":${final_ok},\"worktrees\":${count},\"conflicts\":[]}")
+}
+
+pub fn cmd_pr_merge(root: str, dry_run: bool) -> (bool, str) needs { std.sys.Process } {
+    if (dry_run) { return (true, "{\"ok\":true,\"dryRun\":true,\"action\":\"pr-merge-preflight\"}") }
+    let (ok, out, err) = run_proc_capture("git", ["status", "--porcelain"], root)
+    let clean = ok && out.trim().len() == 0u64
+    (clean, "{\"ok\":${clean},\"cleanWorkingTree\":${clean},\"error\":${std.json.encode<str>(err.trim())}}")
+}

@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Rules of Engagement (.ai/06-roe-scope.md) immutability and target scope guard.
+namespace ssn_hooks
+
+pub const ROE_REL_PATH: str = ".ai/06-roe-scope.md"
+
+priv fn is_net_tool(bin: str) -> bool {
+    bin == "curl" || bin == "wget" || bin == "nc" || bin == "ncat" || bin == "netcat" || bin == "nmap" || bin == "openssl" || bin == "ssh" || bin == "scp" || bin == "sftp" || bin == "dig" || bin == "nslookup" || bin == "host" || bin == "ping" || bin == "traceroute"
+}
+
+priv fn has_unquoted_compound(cmd: str) -> bool {
+    let sq = false
+    let dq = false
+    let i: u64 = 0u64
+    let n = cmd.len()
+    while (i < n) {
+        let b = cmd.byte(i)
+        if (sq) { if (b == 39u8) { sq = false }; i = i + 1u64; continue }
+        if (dq) {
+            if (b == 92u8) { i = i + 2u64; continue }
+            if (b == 96u8 || (b == 36u8 && i + 1u64 < n && cmd.byte(i + 1u64) == 40u8)) { return true }
+            if (b == 34u8) { dq = false }
+            i = i + 1u64
+            continue
+        }
+        if (b == 92u8) { i = i + 2u64; continue }
+        if (b == 39u8) { sq = true; i = i + 1u64; continue }
+        if (b == 34u8) { dq = true; i = i + 1u64; continue }
+        if (b == 124u8 || b == 59u8 || b == 38u8 || b == 96u8 || b == 10u8) { return true }
+        if ((b == 36u8 || b == 60u8 || b == 62u8) && i + 1u64 < n && cmd.byte(i + 1u64) == 40u8) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn extract_host(raw: str) -> str {
+    let s = raw.trim()
+    let after_scheme = match ssn_common.find_opt(s, "://", 0u64) {
+        .Some(idx) => s[(idx + 3u64)..s.len()].clone(),
+        .None => s,
+    }
+    let slash = ssn_common.find_opt(after_scheme, "/", 0u64) ?? after_scheme.len()
+    let auth = after_scheme[0u64..slash]
+    let at = match ssn_common.find_opt(auth, "@", 0u64) {
+        .Some(idx) => auth[(idx + 1u64)..auth.len()].clone(),
+        .None => auth.clone(),
+    }
+    if (at.starts_with("[")) {
+        let rb = ssn_common.find_opt(at, "]", 1u64) ?? at.len()
+        return std.text.ascii_lower_str(at[1u64..rb].clone())
+    }
+    let col = ssn_common.find_opt(at, ":", 0u64) ?? at.len()
+    std.text.ascii_lower_str(at[0u64..col].clone())
+}
+
+priv fn host_matches(host: str, allowed: [str]) -> bool {
+    if (host.len() == 0u64 || host == "metadata.google.internal" || host == "metadata") { return false }
+    if (host == "169.254.169.254" || host == "0.0.0.0" || host == "::") { return false }
+    for pat in allowed {
+        let p = std.text.ascii_lower_str(pat.trim())
+        if (p == "*" || p == "*.*") { continue }
+        if (p.starts_with("*.")) {
+            let tail = p[1u64..p.len()]
+            if (host.ends_with(tail) && host.len() > tail.len()) { return true }
+        } else if (host == p) { return true }
+    }
+    false
+}
+
+pub fn evaluate_roe_pre_tool(ev: HookEvent, root: str, role: str) -> Option<HookDecision> needs { std.sys.Fs } {
+    let roe_path = std.path.join(root, ROE_REL_PATH)
+    let roe_exists = match try std.sys.Fs.lstat(roe_path) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if (role != "pentest" && !roe_exists) { return .None }
+
+    if (ev.kind == "write" || ev.kind == "edit") {
+        for tp in ev.target_paths {
+            let full = std.path.normalize(std.path.join(root, tp))
+            let rel = std.text.ascii_lower_str(std.path.relative(root, full).replace("\\", "/"))
+            if (rel == ROE_REL_PATH) {
+                return .Some(deny("pre:roe-immutable", "Rules of Engagement (.ai/06-roe-scope.md) are operator-locked and cannot be edited by the agent."))
+            }
+        }
+        return .None
+    }
+    if (ev.kind != "shell" || ev.command.len() == 0u64) { return .None }
+    let segs = split_shell_commands(ev.command)
+    let found_net = false
+    let first_bin = ""
+    let first_args: Vec<str> = []
+    for seg in segs {
+        for tok in seg {
+            let b = std.text.ascii_lower_str(ssn_common.basename(tok))
+            let norm = if (b.ends_with(".exe")) { b[0u64..(b.len() - 4u64)].clone() } else { b }
+            if (is_net_tool(norm)) {
+                found_net = true
+                if (first_bin.len() == 0u64) {
+                    first_bin = norm
+                    for i in 1..seg.len() { first_args.push(seg[i].clone()) }
+                }
+            }
+        }
+    }
+    if (!found_net) { return .None }
+    if (has_unquoted_compound(ev.command)) {
+        return .Some(deny("pre:roe-compound", "Compound shell pipelines, lists, or substitutions are blocked for network tools under RoE enforcement."))
+    }
+    if (!roe_exists) {
+        return .Some(deny("pre:roe-invalid", "RoE enforcement blocked execution: Missing RoE contract: .ai/06-roe-scope.md"))
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(roe_path)
+    let raw = match raw_opt {
+        .Some(t) => t,
+        .None => return .Some(deny("pre:roe-invalid", "Unable to read .ai/06-roe-scope.md")),
+    }
+    let fm = ssn_common.parse_frontmatter_strict(raw)
+    if (!fm.ok) {
+        return .Some(deny("pre:roe-invalid", "Invalid RoE frontmatter in .ai/06-roe-scope.md"))
+    }
+    let eng_id = std.text.ascii_lower_str((fm.fields.get_cloned("engagement_id") ?? "").trim())
+    if (eng_id.len() == 0u64 || eng_id == "unconfigured" || eng_id == "none" || eng_id == "tbd" || eng_id == "placeholder") {
+        return .Some(deny("pre:roe-invalid", "RoE engagement_id is unconfigured"))
+    }
+    let allowed = fm.list_fields.get_cloned("allowed_hosts") ?? []
+    for h in allowed {
+        if (h.trim() == "*" || h.trim() == "*.*") {
+            return .Some(deny("pre:roe-invalid", "Wildcard \"*\" host is forbidden in RoE"))
+        }
+    }
+    if (allowed.len() == 0u64) {
+        return .Some(deny("pre:roe-invalid", "RoE defines zero allowed_hosts"))
+    }
+    let targets: Vec<str> = []
+    let i: u64 = 0u64
+    while (i < first_args.len()) {
+        let a = first_args[i]
+        if (a == "-X" || a == "--request" || a == "-H" || a == "--header" || a == "-d" || a == "--data" || a == "-o" || a == "--output" || a == "-p" || a == "--port") {
+            i = i + 2u64
+            continue
+        }
+        if (!a.starts_with("-")) { targets.push(a.clone()) }
+        i = i + 1u64
+    }
+    if (targets.len() == 0u64) {
+        return .Some(deny("pre:roe-target", "Unable to verify target in ${first_bin} invocation under RoE."))
+    }
+    for tgt in targets {
+        let host = extract_host(tgt)
+        if (!host_matches(host, allowed.view_of())) {
+            return .Some(deny("pre:roe-target", "Target \"${host}\" is outside authorized RoE scope"))
+        }
+    }
+    .None
+}

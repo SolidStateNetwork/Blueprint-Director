@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Unit and property tests for ssn_common validators, scanners, and parsers.
+namespace ssn_common
+
+test "validate_slug accepts lowercase hyphen slugs and rejects escapes" {
+    let ok = validate_slug("demo-reel-01")?
+    assert ok == "demo-reel-01"
+    let bad_cases = ["", "../evil", "UPPER", "-bad", "a/b", "a_b"]
+    for b in bad_cases {
+        let res = try validate_slug(b)
+        assert res.is_err()
+    }
+}
+
+test "sanitize_asset_key normalizes punctuation safely" {
+    assert sanitize_asset_key("LOC_Office 1!")? == "loc_office-1"
+    assert sanitize_asset_key("  Hero.Sheet  ")? == "hero-sheet"
+}
+
+test "path_is_within blocks prefix confusion and traversal" {
+    assert path_is_within("/ws", "/ws/inbox/a.mp4")
+    assert !path_is_within("/ws", "/ws2/inbox/a.mp4")
+    assert has_traversal_segment("../secret")
+    assert !has_traversal_segment("inbox/clip.mp4")
+}
+
+test "hygiene detects secrets, internal tokens, em dash, and personal paths" {
+    let pfx = "AIza"
+    let fake_google = "${pfx}00000000000000000000000000000000000"
+    assert has_secret_pattern(fake_google).is_some()
+    let p_oc = "open"
+    let s_oc = "claw"
+    assert has_internal_token("bad ${p_oc}${s_oc} host").is_some()
+    assert has_internal_token(".ssn-node").is_none()
+    assert contains_em_dash("a \u{2014} b")
+    assert !contains_em_dash("a - b")
+    let hp_dir = "/home/"
+    let hp_user = "alice"
+    assert scan_personal_paths("${hp_dir}${hp_user}/secret").len() == 1u64
+    assert scan_personal_paths("/home/user/demo").len() == 0u64
+}
+
+test "frontmatter parser rejects duplicates and parses inline lists" {
+    let md = "---\nname: ssn-director\nlicense: MIT\ntools: [read, edit]\n---\n\nBody\n"
+    let fm = parse_frontmatter_strict(md)
+    assert fm.ok
+    assert fm.fields.get("name")? == "ssn-director"
+    let dup = "---\nname: a\nname: b\n---\n\nBody\n"
+    assert !parse_frontmatter_strict(dup).ok
+}
+
+test "json duplicate key checker rejects duplicate keys" {
+    assert validate_json_no_duplicates("{\"a\":1,\"b\":[2,3]}", "ok.json").len() == 0u64
+    assert validate_json_no_duplicates("{\"a\":1,\"a\":2}", "dup.json").len() == 1u64
+}
+
+test "glob_match covers prefix and suffix patterns" {
+    assert glob_match("packages/ssn_director/src/main.blood", "packages/**")
+    assert glob_match("foo/bar.blood", "**/*.blood")
+    assert !glob_match("foo/bar.txt", "**/*.blood")
+}
+
+test "property: validate_slug rejects empty or uppercase prefix" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(32u64)
+    if (n == 0u64) {
+        assert (try validate_slug("")).is_err()
+    } else {
+        let ch = random.pick(26u64) + 65u64
+        let b = std.bytes.Bytes.new()
+        b.push_byte(ch.to_u8())
+        b.push_str("abc")
+        let s = b.to_str()?
+        assert (try validate_slug(s)).is_err()
+    }
+}

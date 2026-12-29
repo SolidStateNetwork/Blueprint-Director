@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Native Blood CLI entrypoint for ssn-director v2.1 (all 10 subcommands).
+namespace ssn_director
+
+priv fn flag_val(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        if (args[i] == name && i + 1u64 < args.len()) { return args[i + 1u64].clone() }
+        if (args[i].starts_with("${name}=")) { return args[i][(name.len() + 1u64)..args[i].len()].clone() }
+        i = i + 1u64
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: [str], name: str) -> bool {
+    for a in args { if (a == name) { return true } }
+    false
+}
+
+priv fn flag_list(args: [str], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        if (args[i] == name) {
+            let j = i + 1u64
+            while (j < args.len() && !args[j].starts_with("--")) { out.push(args[j].clone()); j = j + 1u64 }
+            return out
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn flag_u64(args: [str], name: str, fallback: u64) -> u64 {
+    let v = flag_val(args, name, "")
+    if (v.len() == 0u64) { return fallback }
+    ssn_common.parse_u64_prefix(v) ?? fallback
+}
+
+priv fn flag_f64(args: [str], name: str, fallback: f64) -> f64 {
+    let v = flag_val(args, name, "")
+    if (v.len() == 0u64) { return fallback }
+    ssn_common.parse_num_prefix(v) ?? fallback
+}
+
+priv fn parse_cues_json(raw: str, timeline: [TimelineEntry]) -> Vec<CaptionCue> fails { std.json.Bad, std.Malformed } {
+    let cues: Vec<CaptionCue> = []
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    while (true) {
+        match cur.next_elem()? {
+            .Some(item) => {
+                let text = item.str_or("text", "")?.trim()
+                if (text.len() == 0u64) { continue }
+                match (item.opt_f64("start")?, item.opt_f64("end")?) {
+                    (.Some(s), .Some(e)) => cues.push(CaptionCue { start: s, end: if (e < s + 0.25) { s + 0.25 } else { e }, text }),
+                    _ => {
+                        let snum = item.u64_or("shot", 0u64)?
+                        let found = false
+                        for t in timeline {
+                            if (t.shot == snum && snum > 0u64) {
+                                let st = t.start + 0.08
+                                let en = if (t.end - 0.08 < st + 0.30) { st + 0.30 } else { t.end - 0.08 }
+                                cues.push(CaptionCue { start: st, end: en, text: text.clone() })
+                                found = true
+                            }
+                        }
+                        if (!found) { fail std.Malformed { at: 0u64 } }
+                    },
+                }
+            },
+            .None => break,
+        }
+    }
+    cues
+}
+
+priv fn copy_vault_asset(ws_root: str, a_dir: str, cat: str, k: str, raw_p: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = ssn_common.resolve_contained_file(raw_p, ws_root)?
+    let ext = ssn_common.ext_lower(src)
+    let dst = std.path.join(std.path.join(a_dir, cat), "${k}${if (ext.len() > 0u64) { ext } else { ".png" }}")
+    let _ = ssn_common.atomic_copy_file(src, dst)?
+    dst
+}
+
+priv fn cmd_archive(ws_root: str, args: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let series_slug = ssn_common.validate_slug(flag_val(args, "--series", ""))?
+    let story_slug = ssn_common.validate_slug(flag_val(args, "--story-slug", ""))?
+    let story_dir = std.path.join(std.path.join(std.path.join(ws_root, "out"), "stories"), story_slug)
+    let proj = load_project(story_dir)?
+    let s_root = std.path.join(std.path.join(ws_root, "out"), "series")
+    let s_dir = std.path.join(s_root, series_slug)
+    let a_dir = std.path.join(s_dir, "assets")
+    ssn_common.ensure_dir_all(std.path.join(a_dir, "characters"))?
+    ssn_common.ensure_dir_all(std.path.join(a_dir, "locations"))?
+    ssn_common.ensure_dir_all(std.path.join(a_dir, "props"))?
+    ssn_common.ensure_dir_all(std.path.join(a_dir, "audio"))?
+    ssn_common.ensure_dir_all(std.path.join(s_dir, "episodes"))?
+
+    let sdata_opt: Option<SeriesData> = try load_series(ws_root, series_slug)
+    let sdata = match sdata_opt {
+        .Some(d) => d,
+        .None => SeriesData { series_slug: series_slug.clone(), aspect: proj.aspect.clone(), width: proj.width, height: proj.height, fps: proj.fps, style_lock: "", music_theme: "", character_assets: [], location_assets: [], prop_assets: [], character_locks: [], location_locks: [], episodes: [], latest_episode: 0u64, latest_cliffhanger: "", latest_last_frame: "" },
+    }
+    if (sdata.aspect != proj.aspect) { fail std.sys.io(std.sys.IoKind.Invalid, "Aspect mismatch vs series vault") }
+    let harvested = harvest_story_md(std.path.join(story_dir, "STORY.md"), ws_root)
+    if (harvested.style_lock.len() > 0u64 && sdata.style_lock.len() == 0u64) { sdata.style_lock = harvested.style_lock }
+    for l in harvested.character_locks { sdata.character_locks.push(l.clone()) }
+    for l in harvested.location_locks { sdata.location_locks.push(l.clone()) }
+
+    for pair in harvested.locations {
+        let (k, raw_p) = pair
+        if (match try std.sys.Fs.exists(raw_p) { .Ok(b) => b, .Err(_) => false }) {
+            let dst = copy_vault_asset(ws_root, a_dir, "locations", k, raw_p)?
+            sdata.location_assets.push("- `${k}`: `${dst}`")
+        }
+    }
+    for kv in flag_list(args, "--characters") {
+        let eq = ssn_common.find_opt(kv, "=", 0u64) ?? fail std.Malformed { at: 0u64 }
+        let k = ssn_common.sanitize_asset_key(kv[0u64..eq].clone())?
+        let dst = copy_vault_asset(ws_root, a_dir, "characters", k, kv[(eq + 1u64)..kv.len()].clone())?
+        sdata.character_assets.push("- `${k}`: `${dst}`")
+    }
+    for kv in flag_list(args, "--locations") {
+        let eq = ssn_common.find_opt(kv, "=", 0u64) ?? fail std.Malformed { at: 0u64 }
+        let k = ssn_common.sanitize_asset_key(kv[0u64..eq].clone())?
+        let dst = copy_vault_asset(ws_root, a_dir, "locations", k, kv[(eq + 1u64)..kv.len()].clone())?
+        sdata.location_assets.push("- `${k}`: `${dst}`")
+    }
+    let ep_num = flag_u64(args, "--episode", sdata.latest_episode + 1u64)
+    let ep_dir = std.path.join(std.path.join(s_dir, "episodes"), "ep${ssn_common.pad2(ep_num)}_${story_slug}")
+    ssn_common.ensure_dir_all(ep_dir)?
+    let _ = ssn_common.atomic_copy_file(std.path.join(story_dir, "project.json"), std.path.join(ep_dir, "project.json"))?
+    let smd = std.path.join(story_dir, "STORY.md")
+    if (match try std.sys.Fs.exists(smd) { .Ok(b) => b, .Err(_) => false }) { let _ = ssn_common.atomic_copy_file(smd, std.path.join(ep_dir, "STORY.md"))? }
+    let lf_arg = flag_val(args, "--last-frame", "")
+    let lf_src = if (lf_arg.len() > 0u64) { ssn_common.resolve_contained_file(lf_arg, ws_root)? } else { find_latest_last_frame(story_dir) }
+    let cliff_dst = ""
+    if (lf_src.len() > 0u64) {
+        cliff_dst = std.path.join(ep_dir, "cliffhanger_last_frame.png")
+        let latest_dst = std.path.join(s_dir, "latest_last_frame.png")
+        let _ = ssn_common.atomic_copy_file(lf_src, cliff_dst)?
+        let _ = ssn_common.atomic_copy_file(lf_src, latest_dst)?
+        sdata.latest_last_frame = latest_dst
+    }
+    let cliff = flag_val(args, "--cliffhanger", "").replace("|", "/").trim()
+    let title = flag_val(args, "--title", story_slug)
+    let summary = flag_val(args, "--summary", "").replace("|", "/").trim()
+    sdata.episodes.push(SeriesEpisode { episode: ep_num, story_slug: story_slug.clone(), title, summary, cliffhanger: cliff.clone(), episode_dir: ep_dir.clone(), cliffhanger_last_frame: cliff_dst, final_video_archived: false })
+    if (ep_num > sdata.latest_episode) { sdata.latest_episode = ep_num }
+    if (cliff.len() > 0u64) { sdata.latest_cliffhanger = cliff }
+    ssn_common.atomic_write_text(std.path.join(s_dir, "series.json"), "${std.json.encode<SeriesData>(sdata)}\n")?
+    let bible = std.path.join(s_dir, "SERIES_BIBLE.md")
+    ssn_common.atomic_write_text(bible, render_series_bible(sdata))?
+    let idx = rebuild_series_index(ws_root)?
+    "{\"ok\":true,\"series_slug\":\"${series_slug}\",\"episode\":${ep_num},\"series_bible_md\":${std.json.encode<str>(bible)},\"index_md\":${std.json.encode<str>(idx)},\"latest_last_frame\":${std.json.encode<str>(sdata.latest_last_frame)}}"
+}
+
+priv fn dispatch(args: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if (args.len() == 0u64 || has_flag(args, "--help") || has_flag(args, "-h")) {
+        return ("Usage: ssn-director <init|storyboard-sheet|probe-and-extract|render-end-card|render-captions|assemble|validate-prompt|archive-episode|list-series|show-series> [flags]", 0u8)
+    }
+    let sub = args[0u64]
+    let ws_default = std.sys.Env.var("SSN_DIRECTOR_WORKSPACE") ?? "./workspace"
+    let ws_raw = flag_val(args, "--workspace-root", ws_default)
+    if (sub == "validate-prompt" && flag_val(args, "--prompt-file", "").len() == 0u64) {
+        let rep = validate_video_prompt(flag_val(args, "--prompt", ""), flag_val(args, "--mode", "i2v"))?
+        return (std.json.encode<PromptReport>(rep), if (rep.ok) { 0u8 } else { 2u8 })
+    }
+    ssn_common.ensure_dir_all(ws_raw)?
+    let ws = std.path.resolve(ws_raw)?
+    if (sub == "validate-prompt") {
+        let pf = ssn_common.resolve_contained_file(flag_val(args, "--prompt-file", ""), ws)?
+        let rep = validate_video_prompt(std.sys.Fs.read_text(pf)?, flag_val(args, "--mode", "i2v"))?
+        return (std.json.encode<PromptReport>(rep), if (rep.ok) { 0u8 } else { 2u8 })
+    } else if (sub == "init") {
+        return (cmd_init(ws, flag_val(args, "--slug", ""), flag_val(args, "--aspect", ""), flag_u64(args, "--fps", 0u64), flag_u64(args, "--shots", 8u64), flag_val(args, "--from-series", ""))?, 0u8)
+    } else if (sub == "storyboard-sheet") {
+        let imgs = flag_list(args, "--images")
+        return (cmd_storyboard_sheet(ws, flag_val(args, "--slug", ""), flag_val(args, "--aspect", "9:16"), imgs.view_of(), flag_val(args, "--out", ""))?, 0u8)
+    } else if (sub == "probe-and-extract") {
+        return (cmd_probe_and_extract(ws, flag_val(args, "--slug", ""), flag_u64(args, "--shot", 1u64), flag_val(args, "--video", ""), flag_val(args, "--aspect", ""), flag_f64(args, "--scdet-threshold", 14.0), flag_u64(args, "--max-internal-cuts", 0u64), has_flag(args, "--expect-speech"), flag_val(args, "--ref-image", ""), !has_flag(args, "--no-register-take"))?, 0u8)
+    } else if (sub == "render-end-card") {
+        let dirs = ensure_story_dirs(ws, flag_val(args, "--slug", ""))?
+        let out_t = confine_out_target(flag_val(args, "--out", ""), dirs.story, "end_card.png")?
+        let cta_def = std.sys.Env.var("SSN_DIRECTOR_DEFAULT_CTA") ?? ""
+        let (w, h) = render_end_card(dirs.story, flag_val(args, "--aspect", "9:16"), flag_val(args, "--headline", ""), flag_val(args, "--subheadline", ""), flag_val(args, "--cta", cta_def), flag_val(args, "--bg-color", "#0E1013"), flag_val(args, "--accent-color", "#C9410C"), flag_val(args, "--text-color", "#F9F9F8"), out_t)?
+        return ("{\"ok\":true,\"output\":${std.json.encode<str>(out_t)},\"width\":${w},\"height\":${h}}", 0u8)
+    } else if (sub == "render-captions") {
+        let dirs = ensure_story_dirs(ws, flag_val(args, "--slug", ""))?
+        let cf = flag_val(args, "--captions-file", "")
+        let raw_json = if (cf.len() > 0u64) { std.sys.Fs.read_text(ssn_common.resolve_contained_file(cf, ws)?)? } else { flag_val(args, "--captions-json", "[]") }
+        let tl_p = std.path.join(dirs.norm, "timeline.json")
+        let tl_raw: Option<str> = try std.sys.Fs.read_text(tl_p)
+        let tl: Vec<TimelineEntry> = match tl_raw {
+            .Some(txt) => {
+                let dec_opt: Option<Vec<TimelineEntry>> = try std.json.decode<Vec<TimelineEntry>>(txt)
+                dec_opt ?? []
+            },
+            .None => [],
+        }
+        let cues = parse_cues_json(raw_json, tl.view_of())?
+        let (srt, ass) = render_captions_files(dirs.story, flag_val(args, "--aspect", "9:16"), cues.view_of())?
+        let burn = flag_val(args, "--burn-into", "")
+        let cap_vid = ""
+        if (burn.len() > 0u64) {
+            let src_v = ssn_common.resolve_contained_file(burn, ws)?
+            let out_v = confine_out_target(flag_val(args, "--out", ""), dirs.story, "final_captioned.mp4")?
+            burn_in_captions(src_v, ass, out_v, probe_media(src_v)?.duration)?
+            cap_vid = out_v
+        }
+        return ("{\"ok\":true,\"cue_count\":${cues.len()},\"srt_path\":${std.json.encode<str>(srt)},\"ass_path\":${std.json.encode<str>(ass)},\"captioned_video\":${std.json.encode<str>(cap_vid)}}", 0u8)
+    } else if (sub == "assemble") {
+        let opts = AssembleOpts {
+            slug: flag_val(args, "--slug", ""), aspect: flag_val(args, "--aspect", "9:16"), clips: flag_list(args, "--clips"),
+            allow_partial: has_flag(args, "--allow-partial-shots"), music: flag_val(args, "--music", ""),
+            music_db: flag_f64(args, "--music-db", -14.0), music_unducked_db: flag_f64(args, "--music-unducked-db", -8.5),
+            duck_music: !has_flag(args, "--no-duck-music"), voiceover: flag_val(args, "--voiceover", ""),
+            end_card: flag_val(args, "--end-card", ""), end_card_sec: flag_f64(args, "--end-card-seconds", 2.5),
+            trim_head: flag_f64(args, "--trim-head", 0.0), trim_tail: flag_f64(args, "--trim-tail", 0.0),
+            cut_on_action: has_flag(args, "--cut-on-action"), fade_ms: flag_u64(args, "--audio-fade-ms", 80u64),
+            speech_guard_db: flag_f64(args, "--speech-guard-db", -28.0), speech_guard: !has_flag(args, "--no-speech-guard"),
+            color_match: has_flag(args, "--color-match"), film_grain: has_flag(args, "--film-grain"),
+            share_copy: !has_flag(args, "--no-share-copy"), share_max_mb: flag_f64(args, "--share-max-mb", 14.5),
+            captions_file: flag_val(args, "--captions-file", ""), burn_captions: has_flag(args, "--burn-captions"),
+            fps: flag_u64(args, "--fps", 30u64), max_mb: flag_f64(args, "--max-mb", 58.0),
+        }
+        return (cmd_assemble(ws, opts)?, 0u8)
+    } else if (sub == "archive-episode") {
+        return (cmd_archive(ws, args)?, 0u8)
+    } else if (sub == "list-series") {
+        return (list_series_json(ws)?, 0u8)
+    } else if (sub == "show-series") {
+        let s = load_series(ws, flag_val(args, "--series", ""))?
+        return ("{\"ok\":true,\"series\":${std.json.encode<SeriesData>(s)}}", 0u8)
+    }
+    fail std.Malformed { at: 0u64 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            let (out, code) = dispatch(args.view_of())?
+            let _ = match try std.sys.Stdio.write_out(std.bytes.of_str("${out}\n").view_of()) {
+                .Ok(_) => (),
+                .Err(e) => { std.sys.Stdio.eprintln("{\"ok\":false,\"error\":${std.json.encode<str>(std.text.show(e))}}"); return 1u8 },
+            }
+            code
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":${std.json.encode<str>("${std.text.show(kind)}: ${path}")}}")
+                1u8
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":${std.json.encode<str>("malformed input at ${at}")}}")
+                1u8
+            },
+            std.json.Bad { at, field, expected, found } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":${std.json.encode<str>("bad json at ${at} field ${field}: expected ${expected}, found ${found}")}}")
+                1u8
+            },
+        }
+    }
+}

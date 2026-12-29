@@ -1,0 +1,10 @@
+Package {
+    name: "ssn_hooks"
+    src: "src"
+    entry: "ssn_hooks.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "ssn_common", caps: [.Fs, .Env, .Stdio, .Clock] }
+    ]
+}

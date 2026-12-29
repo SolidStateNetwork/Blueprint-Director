@@ -1,0 +1,10 @@
+Package {
+    name: "ssn_director"
+    src: "src"
+    entry: "ssn_director.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "ssn_common", caps: [.Fs, .Env, .Stdio, .Clock] }
+    ]
+}

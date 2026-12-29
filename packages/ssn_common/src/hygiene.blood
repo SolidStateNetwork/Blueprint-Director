@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Secret, Unicode, personal-path, internal-token, stub, and memory payload scanners.
+namespace ssn_common
+
+pub struct HygieneReport {
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+pub fn has_secret_pattern(text: str) -> Option<str> {
+    let pem_a = "-----BEG"
+    let pem_b = "IN "
+    let pem_c = "PRIVATE "
+    let pem_d = "KEY-----"
+    if (text.contains("${pem_a}${pem_b}") && text.contains("${pem_c}${pem_d}")) {
+        return .Some("Private Key Block")
+    }
+    if (has_prefixed_token(text, "sk-ant-", 32u64)) { return .Some("Anthropic API Key") }
+    if (has_prefixed_token(text, "sk-proj-", 32u64)) { return .Some("OpenAI API Key") }
+    if (has_prefixed_token(text, "sk-svcacct-", 32u64)) { return .Some("OpenAI API Key") }
+    if (has_prefixed_token(text, "sk_live_", 24u64)) { return .Some("Stripe Live Key") }
+    if (has_prefixed_token(text, "AIza", 35u64)) { return .Some("Google API Key") }
+    if (has_prefixed_token(text, "AKIA", 16u64)) { return .Some("AWS Access Key") }
+    if (has_prefixed_token(text, "ghp_", 36u64) || has_prefixed_token(text, "gho_", 36u64) || has_prefixed_token(text, "ghu_", 36u64) || has_prefixed_token(text, "ghs_", 36u64) || has_prefixed_token(text, "ghr_", 36u64)) {
+        return .Some("GitHub Classic PAT")
+    }
+    if (has_prefixed_token(text, "github_pat_", 22u64)) { return .Some("GitHub Fine-Grained PAT") }
+    if (has_prefixed_token(text, "xoxb-", 10u64) || has_prefixed_token(text, "xoxp-", 10u64) || has_prefixed_token(text, "xoxa-", 10u64) || has_prefixed_token(text, "xoxr-", 10u64) || has_prefixed_token(text, "xoxs-", 10u64)) {
+        return .Some("Slack Token")
+    }
+    if (has_prefixed_token(text, "npm_", 36u64)) { return .Some("npm Access Token") }
+    if (has_prefixed_token(text, "hf_", 28u64)) { return .Some("HuggingFace Token") }
+    if (has_prefixed_token(text, "xai-", 24u64)) { return .Some("xAI API Key") }
+    if (has_prefixed_token(text, "dop_v1_", 64u64)) { return .Some("DigitalOcean PAT") }
+    if (has_openai_bare_key(text)) { return .Some("OpenAI API Key") }
+    if (has_sendgrid_key(text)) { return .Some("SendGrid API Key") }
+    .None
+}
+
+priv fn is_tok_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95u8 || b == 45u8
+}
+
+priv fn has_prefixed_token(text: str, prefix: str, min_tail: u64) -> bool {
+    let pos: u64 = 0u64
+    let plen = prefix.len()
+    let tlen = text.len()
+    while (pos < tlen) {
+        let idx = find_opt(text, prefix, pos) ?? return false
+        let ok_left = idx == 0u64 || !is_tok_byte(text.byte(idx - 1u64))
+        if (ok_left) {
+            let cur = idx + plen
+            let count: u64 = 0u64
+            while (cur < tlen && is_tok_byte(text.byte(cur))) {
+                cur = cur + 1u64
+                count = count + 1u64
+            }
+            if (count >= min_tail) { return true }
+        }
+        pos = idx + 1u64
+    }
+    false
+}
+
+priv fn has_openai_bare_key(text: str) -> bool {
+    let pos: u64 = 0u64
+    let tlen = text.len()
+    while (pos < tlen) {
+        let idx = find_opt(text, "sk-", pos) ?? return false
+        let ok_left = idx == 0u64 || !is_tok_byte(text.byte(idx - 1u64))
+        if (ok_left) {
+            let after = text[(idx + 3u64)..tlen]
+            if (!after.starts_with("ant-") && !after.starts_with("live_") && !after.starts_with("test_")) {
+                let count: u64 = 0u64
+                let cur = idx + 3u64
+                while (cur < tlen && is_tok_byte(text.byte(cur))) {
+                    cur = cur + 1u64
+                    count = count + 1u64
+                }
+                if (count >= 32u64) { return true }
+            }
+        }
+        pos = idx + 1u64
+    }
+    false
+}
+
+priv fn has_sendgrid_key(text: str) -> bool {
+    let pos: u64 = 0u64
+    let tlen = text.len()
+    while (pos < tlen) {
+        let idx = find_opt(text, "SG.", pos) ?? return false
+        let ok_left = idx == 0u64 || !is_tok_byte(text.byte(idx - 1u64))
+        if (ok_left) {
+            let cur = idx + 3u64
+            let a: u64 = 0u64
+            while (cur < tlen && is_tok_byte(text.byte(cur))) { cur = cur + 1u64; a = a + 1u64 }
+            if (a >= 20u64 && cur < tlen && text.byte(cur) == 46u8) {
+                cur = cur + 1u64
+                let b: u64 = 0u64
+                while (cur < tlen && is_tok_byte(text.byte(cur))) { cur = cur + 1u64; b = b + 1u64 }
+                if (b >= 38u64) { return true }
+            }
+        }
+        pos = idx + 1u64
+    }
+    false
+}
+
+pub fn scan_unicode_safety(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let idx: u64 = 0u64
+    let tlen = text.len()
+    while (idx < tlen) {
+        let d = std.text.decode_char(text, idx)
+        let cp: u32 = d.c
+        if (cp == 10u32) {
+            line = line + 1u64
+            col = 1u64
+        } else {
+            if ((cp >= 0x202Au32 && cp <= 0x202Eu32) || (cp >= 0x2066u32 && cp <= 0x2069u32)) {
+                out.push("Unsafe Unicode (trojan-bidi) at ${line}:${col}")
+            } else if (cp >= 0xE0000u32 && cp <= 0xE007Fu32) {
+                out.push("Unsafe Unicode (unicode-tag) at ${line}:${col}")
+            } else if (cp == 0x200Bu32 || cp == 0x200Cu32) {
+                out.push("Unsafe Unicode (zero-width) at ${line}:${col}")
+            } else if (cp == 0xFEFFu32 && idx > 0u64) {
+                out.push("Unsafe Unicode (mid-file-bom) at ${line}:${col}")
+            } else if ((cp >= 0x3400u32 && cp <= 0x9FFFu32) || (cp >= 0xF900u32 && cp <= 0xFAFFu32)) {
+                out.push("Non-English (CJK) character at ${line}:${col}")
+            }
+            col = col + 1u64
+        }
+        idx = idx + d.len
+    }
+    out
+}
+
+pub fn contains_em_dash(text: str) -> bool {
+    let idx: u64 = 0u64
+    while (idx < text.len()) {
+        let d = std.text.decode_char(text, idx)
+        let cp: u32 = d.c
+        if (cp == 0x2014u32) { return true }
+        idx = idx + d.len
+    }
+    false
+}
+
+priv fn is_safe_username(u: str) -> bool {
+    let low = std.text.ascii_lower_str(u)
+    low == "user" || low == "username" || low == "yourname" || low == "yourusername" || low == "your-username" || low == "example" || low == "me" || low == "you" || low == "runner" || low == "ubuntu" || low == "node" || low == "vscode" || low == "antigravity"
+}
+
+pub fn scan_personal_paths(text: str) -> Vec<str> {
+    let hits: Vec<str> = []
+    let prefixes = ["/Users/", "/home/"]
+    for pfx in prefixes {
+        let pos: u64 = 0u64
+        while (pos < text.len()) {
+            let idx = find_opt(text, pfx, pos) ?? break
+            let ok_left = idx == 0u64 || (!is_ascii_alnum(text.byte(idx - 1u64)) && text.byte(idx - 1u64) != 47u8)
+            if (ok_left) {
+                let start = idx + pfx.len()
+                let cur = start
+                while (cur < text.len() && (is_ascii_alnum(text.byte(cur)) || text.byte(cur) == 46u8 || text.byte(cur) == 95u8 || text.byte(cur) == 45u8)) {
+                    cur = cur + 1u64
+                }
+                if (cur > start + 1u64) {
+                    let user = text[start..cur]
+                    if (!is_safe_username(user)) {
+                        hits.push("Personal filesystem path \"${pfx}${user}\"")
+                    }
+                }
+            }
+            pos = idx + 1u64
+        }
+    }
+    hits
+}
+
+pub fn has_internal_token(text: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(text)
+    let p_oc = "open"
+    let s_oc = "claw"
+    let p_cn = "coder"
+    let s_cn = "-node"
+    let p_v = "vps"
+    let p_lx = "lxc"
+    let s_lx = "230"
+    let p_sr = "/sr"
+    let s_sr = "v/"
+    let p_tl = ".s"
+    let s_tl = "sn"
+    let toks = ["${p_oc}${s_oc}", "${p_cn}${s_cn}", "${p_v}1", "${p_v}2", "${p_lx}${s_lx}", "${p_sr}${s_sr}"]
+    for tok in toks {
+        if (low.contains(tok)) { return .Some(tok.clone()) }
+    }
+    let t_tld = "${p_tl}${s_tl}"
+    let pos: u64 = 0u64
+    while (pos < low.len()) {
+        let idx = find_opt(low, t_tld, pos) ?? return .None
+        let after = idx + t_tld.len()
+        if (after >= low.len() || (!is_lower_alnum(low.byte(after)) && low.byte(after) != 95u8 && low.byte(after) != 45u8)) {
+            return .Some(t_tld)
+        }
+        pos = idx + 1u64
+    }
+    .None
+}
+
+pub fn scan_text_hygiene(content: str, is_markdown: bool, is_code: bool, max_lines: u64) -> HygieneReport {
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    match has_secret_pattern(content) {
+        .Some(name) => errors.push("Potential hardcoded secret (${name})"),
+        .None => {}
+    }
+    for u in scan_unicode_safety(content) {
+        errors.push(u.clone())
+    }
+    if (has_merge_conflict(content, is_markdown)) {
+        errors.push("Unresolved Git merge conflict marker")
+    }
+    for p in scan_personal_paths(content) {
+        errors.push(p.clone())
+    }
+    if (is_code) {
+        let p_st = "TO"
+        let s_st = "DO: implement later"
+        let stub_a = "// ${p_st}${s_st}"
+        let stub_b = "# ${p_st}${s_st}"
+        let p_db = "[SSN-"
+        let s_db = "DBG-"
+        let dbg_tok = "${p_db}${s_db}"
+        if (content.contains(stub_a) || content.contains(stub_b)) {
+            errors.push("Forbidden unfinished production stub marker")
+        }
+        if (content.contains(dbg_tok)) {
+            errors.push("Forbidden leftover diagnostic debug probe marker")
+        }
+        let line_count: u64 = if (content.len() == 0u64) { 0u64 } else { content.lines().len() }
+        if (line_count > max_lines) {
+            warnings.push("File exceeds ${max_lines} lines (${line_count} lines)")
+        }
+    }
+    HygieneReport { errors, warnings }
+}
+
+priv fn has_merge_conflict(content: str, is_markdown: bool) -> bool {
+    let in_fence = false
+    for line in content.lines() {
+        let t = line.trim()
+        if (is_markdown && (t.starts_with("```") || t.starts_with("~~~"))) {
+            in_fence = !in_fence
+            continue
+        }
+        if (in_fence) { continue }
+        if (line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ")) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn sanitize_memory_payload(text: str) -> Vec<str> {
+    let reasons: Vec<str> = []
+    if (text.len() > 65536u64) { reasons.push("Payload exceeds 64 KiB limit") }
+    if (text.contains("\0")) { reasons.push("Payload contains NUL byte") }
+    match has_secret_pattern(text) {
+        .Some(name) => reasons.push("Contains secret pattern: ${name}"),
+        .None => {}
+    }
+    for u in scan_unicode_safety(text) { reasons.push(u.clone()) }
+    let low = std.text.ascii_lower_str(text)
+    if (low.contains("<!--") && (low.contains("ignore previous instructions") || low.contains("ignore all instructions") || low.contains("do not tell"))) {
+        reasons.push("Contains hidden comment instruction override")
+    }
+    reasons
+}

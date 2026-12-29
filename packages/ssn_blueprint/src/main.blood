@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Native Blood CLI entrypoint for ssn-blueprint (init, clean, repair, doctor, verify, audits, dev tools).
+namespace ssn_blueprint
+
+priv fn emit(s: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    let _ = match try std.sys.Stdio.write_out(std.bytes.of_str("${s}\n").view_of()) { .Ok(_) => (), .Err(_) => return 1u8 }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() == 0u64 || has_flag(args.view_of(), "--help") || has_flag(args.view_of(), "-h")) {
+            return emit("{\"ok\":true,\"usage\":\"ssn-blueprint <init|clean|repair|doctor|verify|seam-audit|audit-deps-ci|eval-routing|repo-map|diff-review|worktree-board|pr-merge> [flags]\"}", 0u8)
+        }
+        let cmd = args[0u64]
+        let root_raw = flag_val(args.view_of(), "--root", ".")
+        let root_opt: Option<str> = try std.path.resolve(root_raw)
+        let root = root_opt ?? root_raw
+        let (ok, json) = if (cmd == "init" || cmd == "repair") {
+            let role = flag_val(args.view_of(), "--role", "developer")
+            let stack = flag_val(args.view_of(), "--stack", "auto")
+            let harnesses = flag_val(args.view_of(), "--harnesses", "all")
+            let res_opt: Option<(bool, str)> = try cmd_init(root, role, stack, harnesses, cmd == "repair" || has_flag(args.view_of(), "--force"))
+            res_opt ?? (false, "{\"ok\":false,\"error\":\"init failed\"}")
+        } else if (cmd == "clean") {
+            let res_opt: Option<(bool, str)> = try cmd_clean(root, has_flag(args.view_of(), "--force"))
+            res_opt ?? (false, "{\"ok\":false,\"error\":\"clean failed\"}")
+        } else if (cmd == "doctor") {
+            cmd_doctor(root, has_flag(args.view_of(), "--allow-missing-ffmpeg"))
+        } else if (cmd == "verify") {
+            cmd_verify(root)
+        } else if (cmd == "seam-audit") {
+            cmd_seam_audit(root, has_flag(args.view_of(), "--strict"))
+        } else if (cmd == "audit-deps-ci") {
+            cmd_audit_deps_ci(root, has_flag(args.view_of(), "--strict"))
+        } else if (cmd == "eval-routing") {
+            cmd_eval_routing(root)
+        } else if (cmd == "repo-map") {
+            cmd_repo_map(root)
+        } else if (cmd == "diff-review") {
+            cmd_diff_review(root, flag_val(args.view_of(), "--base", ""))
+        } else if (cmd == "worktree-board") {
+            cmd_worktree_board(root, has_flag(args.view_of(), "--strict"))
+        } else if (cmd == "pr-merge") {
+            cmd_pr_merge(root, has_flag(args.view_of(), "--dry-run"))
+        } else {
+            (false, "{\"ok\":false,\"error\":\"unknown subcommand: ${cmd}\"}")
+        }
+        emit(json, if (ok) { 0u8 } else { 1u8 })
+    }
+}

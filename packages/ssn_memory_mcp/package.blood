@@ -1,0 +1,11 @@
+Package {
+    name: "ssn_memory_mcp"
+    src: "src"
+    entry: "ssn_memory_mcp.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    test_caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "ssn_common", caps: [.Fs, .Env, .Stdio, .Clock] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

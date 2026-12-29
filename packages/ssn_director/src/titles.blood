@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Hex color conversion, libass end-cards, Safe-Zone captions, and <=14.5 MiB share copy export.
+namespace ssn_director
+
+pub struct CaptionCue {
+    pub start: f64,
+    pub end: f64,
+    pub text: str,
+}
+
+pub struct ShareExport {
+    pub path: str,
+    pub method: str,
+    pub size_mb: f64,
+    pub under_cap: bool,
+}
+
+pub fn validate_hex_color(raw: str) -> str fails { std.Malformed } {
+    let t = raw.trim()
+    let hex = if (t.starts_with("#")) { t[1u64..t.len()].clone() } else { t }
+    if (hex.len() != 6u64) { fail std.Malformed { at: 0u64 } }
+    let out = std.bytes.Bytes.new()
+    for i in 0..6u64 {
+        let b = hex.byte(i)
+        let is_hex = ssn_common.is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if (!is_hex) { fail std.Malformed { at: i } }
+        if (b >= 97u8 && b <= 102u8) { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str()?
+}
+
+pub fn hex_to_ffmpeg_rgb(raw: str) -> str fails { std.Malformed } {
+    "0x${validate_hex_color(raw)?}"
+}
+
+pub fn hex_to_ass_bgr(raw: str, alpha: str = "00") -> str fails { std.Malformed } {
+    let h = validate_hex_color(raw)?
+    let a = alpha.trim()
+    if (a.len() != 2u64) { fail std.Malformed { at: 0u64 } }
+    "&H${a}${h[4..6]}${h[2..4]}${h[0..2]}"
+}
+
+pub fn sanitize_ass_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let idx: u64 = 0u64
+    while (idx < text.len()) {
+        let d = std.text.decode_char(text, idx)
+        let cp: u32 = d.c
+        if (cp == 13u32) {
+            // Skip CR; LF emits ASS newline.
+        } else if (cp == 10u32) {
+            out.push_str("\\N")
+        } else if (cp == 123u32) {
+            out.push_byte(40u8)
+        } else if (cp == 125u32) {
+            out.push_byte(41u8)
+        } else if (cp >= 32u32) {
+            out.push_str(text[idx..(idx + d.len)])
+        }
+        idx = idx + d.len
+    }
+    match try out.to_str() { .Ok(s) => s, .Err(_) => "" }
+}
+
+pub fn format_srt_ts(seconds: f64) -> str {
+    let clamped = if (seconds < 0.0) { 0.0 } else { seconds }
+    let ms_total = (clamped * 1000.0 + 0.5).to_u64()
+    let hrs = ms_total / 3_600_000u64
+    let rem = ms_total % 3_600_000u64
+    let mins = rem / 60_000u64
+    let rem2 = rem % 60_000u64
+    let secs = rem2 / 1000u64
+    let ms = rem2 % 1000u64
+    "${ssn_common.pad2(hrs)}:${ssn_common.pad2(mins)}:${ssn_common.pad2(secs)},${ssn_common.pad3(ms)}"
+}
+
+pub fn format_ass_ts(seconds: f64) -> str {
+    let clamped = if (seconds < 0.0) { 0.0 } else { seconds }
+    let cs_total = (clamped * 100.0 + 0.5).to_u64()
+    let hrs = cs_total / 360_000u64
+    let rem = cs_total % 360_000u64
+    let mins = rem / 6_000u64
+    let rem2 = rem % 6_000u64
+    let secs = rem2 / 100u64
+    let cs = rem2 % 100u64
+    "${hrs}:${ssn_common.pad2(mins)}:${ssn_common.pad2(secs)}.${ssn_common.pad2(cs)}"
+}
+
+pub fn probe_audio_levels(video: str, has_audio: bool) -> AudioLevels needs { std.sys.Process } {
+    if (!has_audio) {
+        return AudioLevels { n_samples: 0u64, mean_db: -91.0, max_db: -91.0, is_silent: true, is_clipping: false }
+    }
+    let args = ["-nostdin", "-hide_banner", "-loglevel", "info", "-i", video.clone(), "-af", "volumedetect", "-vn", "-f", "null", "-"]
+    let out = match try run_proc("ffmpeg", args) {
+        .Ok(o) => o,
+        .Err(_) => return AudioLevels { n_samples: 0u64, mean_db: -91.0, max_db: -91.0, is_silent: true, is_clipping: false },
+    }
+    if (!exit_ok(out.status)) {
+        return AudioLevels { n_samples: 0u64, mean_db: -91.0, max_db: -91.0, is_silent: true, is_clipping: false }
+    }
+    parse_volumedetect_output(out.stderr)
+}
+
+pub fn measure_window_max_db(video: str, has_audio: bool, start_sec: f64, dur_sec: f64) -> f64 needs { std.sys.Process } {
+    if (!has_audio || dur_sec <= 0.01) { return -91.0 }
+    let st = if (start_sec < 0.0) { 0.0 } else { start_sec }
+    let args = ["-nostdin", "-hide_banner", "-loglevel", "info", "-ss", ssn_common.fmt_fixed(st, 3u64), "-t", ssn_common.fmt_fixed(dur_sec, 3u64), "-i", video.clone(), "-af", "volumedetect", "-vn", "-f", "null", "-"]
+    let out = match try run_proc("ffmpeg", args) { .Ok(o) => o, .Err(_) => return -91.0 }
+    if (!exit_ok(out.status)) { return -91.0 }
+    parse_volumedetect_output(out.stderr).max_db
+}
+
+pub fn probe_frame_color_stats(frame_path: str) -> ColorStats needs { std.sys.Process } fails { std.sys.IoError } {
+    let filter = "signalstats,metadata=mode=print"
+    let args = ["-nostdin", "-hide_banner", "-loglevel", "info", "-i", frame_path.clone(), "-vf", filter, "-frames:v", "1", "-f", "null", "-"]
+    let out = run_proc_ok("ffmpeg", args)?
+    parse_signalstats_output(out.stderr)
+}
+
+pub fn render_end_card(story_dir: str, aspect: str, headline: str, subheadline: str, cta: str, bg_color: str, accent_color: str, text_color: str, out_path: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let (width, height) = aspect_dims(aspect)?
+    let norm_dir = std.path.join(story_dir, "norm")
+    ssn_common.ensure_dir_all(norm_dir)?
+    let fg_bgr = hex_to_ass_bgr(text_color, "00")?
+    let sub_bgr = hex_to_ass_bgr(text_color, "33")?
+    let acc_bgr = hex_to_ass_bgr(accent_color, "00")?
+    let bg_rgb = hex_to_ffmpeg_rgb(bg_color)?
+    let acc_rgb = hex_to_ffmpeg_rgb(accent_color)?
+    let hl_text = sanitize_ass_text(headline.trim())
+    if (hl_text.len() == 0u64) { fail std.Malformed { at: 0u64 } }
+    let sub_text = sanitize_ass_text(subheadline.trim())
+    let cta_text = sanitize_ass_text(cta.trim())
+
+    let hl_size = if (aspect == "9:16") { 64u64 } else { 68u64 }
+    let sub_size = 34u64
+    let cta_size = if (aspect == "9:16") { 40u64 } else { 38u64 }
+    let bar_w = if (aspect == "9:16") { 160u64 } else { 180u64 }
+    let bar_x = (width - bar_w) / 2u64
+    let bar_y = if (aspect == "9:16") { 760u64 } else { 360u64 }
+    let hl_mv = if (aspect == "9:16") { 80u64 } else { 40u64 }
+    let cta_mv = if (aspect == "9:16") { 280u64 } else { 120u64 }
+    let mlr = if (aspect == "9:16") { 90u64 } else { 140u64 }
+
+    let events: Vec<str> = ["Dialogue: 0,0:00:00.00,0:00:05.00,Headline,,0,0,0,,${hl_text}"]
+    if (sub_text.len() > 0u64) { events.push("Dialogue: 0,0:00:00.00,0:00:05.00,Sub,,0,0,0,,${sub_text}") }
+    if (cta_text.len() > 0u64) { events.push("Dialogue: 0,0:00:00.00,0:00:05.00,Brand,,0,0,0,,${cta_text}") }
+
+    let ass = "[Script Info]\nScriptType: v4.00+\nPlayResX: ${width}\nPlayResY: ${height}\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Headline,Liberation Sans,${hl_size},${fg_bgr},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,${mlr},${mlr},${hl_mv},1\nStyle: Sub,Liberation Sans,${sub_size},${sub_bgr},&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,${mlr},${mlr},${hl_mv},1\nStyle: Brand,Liberation Sans,${cta_size},${acc_bgr},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,1,0,1,0,0,2,${mlr},${mlr},${cta_mv},1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${std.text.join(events, "\n")}\n"
+    let ass_name = ".tmp-endcard.ass"
+    let ass_path = std.path.join(norm_dir, ass_name)
+    let tmp_out = "${out_path}.tmp.png"
+    ssn_common.atomic_write_text(ass_path, ass)?
+    let out_parent = match try std.path.parent(out_path) { .Ok(p) => p, .Err(_) => "." }
+    let out_abs = std.path.resolve(out_parent)?
+    let tmp_abs = std.path.join(out_abs, ssn_common.basename(tmp_out))
+    let vf = "drawbox=x=${bar_x}:y=${bar_y}:w=${bar_w}:h=6:color=${acc_rgb}@1:t=fill,ass=filename=${ass_name}"
+    let args = ["-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=${bg_rgb}:s=${width}x${height}:d=1", "-vf", vf, "-frames:v", "1", tmp_abs.clone()]
+    let _ = run_proc_ok("ffmpeg", args, norm_dir)?
+    let _ = match try std.sys.Fs.remove(ass_path) { .Ok(_) => (), .Err(_) => () }
+    std.sys.Fs.rename(tmp_abs, out_path)?
+    (width, height)
+}
+
+pub fn render_captions_files(story_dir: str, aspect: str, cues: [CaptionCue]) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if (cues.len() == 0u64) { fail std.Malformed { at: 0u64 } }
+    let (width, height) = aspect_dims(aspect)?
+    let srt_blocks: Vec<str> = []
+    let ass_events: Vec<str> = []
+    for idx in 0..cues.len() {
+        let c = cues[idx]
+        srt_blocks.push("${idx + 1u64}\n${format_srt_ts(c.start)} --> ${format_srt_ts(c.end)}\n${c.text}\n")
+        ass_events.push("Dialogue: 0,${format_ass_ts(c.start)},${format_ass_ts(c.end)},Caption,,0,0,0,,${sanitize_ass_text(c.text)}")
+    }
+    let srt_path = std.path.join(story_dir, "captions.srt")
+    ssn_common.atomic_write_text(srt_path, std.text.join(srt_blocks, "\n"))?
+    let fsize = if (aspect == "9:16") { 48u64 } else { 44u64 }
+    let ml = if (aspect == "9:16") { 84u64 } else { 120u64 }
+    let mr = if (aspect == "9:16") { 130u64 } else { 120u64 }
+    let mv = if (aspect == "9:16") { 340u64 } else { 72u64 }
+    let ass_text = "[Script Info]\nScriptType: v4.00+\nPlayResX: ${width}\nPlayResY: ${height}\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Caption,Liberation Sans,${fsize},&H00F8F9F9,&H000000FF,&H00000000,&H990E1013,-1,0,0,0,100,100,0,0,3,10,0,2,${ml},${mr},${mv},1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${std.text.join(ass_events, "\n")}\n"
+    let ass_path = std.path.join(story_dir, "captions.ass")
+    ssn_common.atomic_write_text(ass_path, ass_text)?
+    (srt_path, ass_path)
+}
+
+pub fn burn_in_captions(src_video: str, ass_path: str, dst_video: str, duration: f64, max_mb: f64 = 58.0) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dur = if (duration < 1.0) { 1.0 } else { duration }
+    let raw_kbps = ((max_mb * 8192.0 * 0.90) / dur).to_i64() - 160i64
+    let kbps = if (raw_kbps < 1200i64) { 1200u64 } else if (raw_kbps > 8000i64) { 8000u64 } else { raw_kbps.to_u64() }
+    let ass_dir = match try std.path.parent(ass_path) { .Ok(p) => p, .Err(_) => "." }
+    let ass_name = ssn_common.basename(ass_path)
+    let src_abs = std.path.resolve(src_video)?
+    let dst_parent_raw = match try std.path.parent(dst_video) { .Ok(p) => p, .Err(_) => "." }
+    let dst_parent = std.path.resolve(dst_parent_raw)?
+    let tmp_abs = std.path.join(dst_parent, ".tmp-cap-${ssn_common.basename(dst_video)}")
+    let maxr = (kbps.to_f64() * 1.15).to_u64()
+    let args = [
+        "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", src_abs, "-vf", "ass=filename=${ass_name}",
+        "-c:v", "libx264", "-preset", "fast", "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-b:v", "${kbps}k", "-maxrate", "${maxr}k", "-bufsize", "${kbps * 2u64}k",
+        "-c:a", "copy", "-movflags", "+faststart", tmp_abs.clone(),
+    ]
+    let _ = run_proc_ok("ffmpeg", args, ass_dir)?
+    std.sys.Fs.rename(tmp_abs, dst_video)?
+}
+
+pub fn export_share_copy(master_mp4: str, share_mp4: str, duration: f64, aspect: str, max_mb: f64 = 14.5) -> ShareExport needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cap_bytes = (max_mb * 1024.0 * 1024.0).to_u64()
+    let master_bytes = (std.sys.Fs.stat(master_mp4)?).len
+    if (master_bytes <= cap_bytes) {
+        let _ = ssn_common.atomic_copy_file(master_mp4, share_mp4)?
+        return ShareExport { path: share_mp4.clone(), method: "copy", size_mb: master_bytes.to_f64() / (1024.0 * 1024.0), under_cap: true }
+    }
+    let dur = if (duration < 1.0) { 1.0 } else { duration }
+    let avail = ((max_mb * 8192.0 * 0.85) / dur) - 128.0
+    let v_kbps: u64 = if (avail < 250.0) { 250u64 } else if (avail > 4500.0) { 4500u64 } else { avail.to_u64() }
+    let (tw, th) = if (aspect == "9:16") { (720u64, 1280u64) } else { (1280u64, 720u64) }
+    let vf = if (v_kbps < 2000u64) { "scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p" } else { "format=yuv420p" }
+    let tmp = "${share_mp4}.tmp.mp4"
+    let second = if ((v_kbps.to_f64() * 0.70).to_u64() < 200u64) { 200u64 } else { (v_kbps.to_f64() * 0.70).to_u64() }
+    let attempts = [v_kbps, second]
+    for ak in attempts {
+        let args = [
+            "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-i", master_mp4.clone(),
+            "-vf", vf.clone(), "-c:v", "libx264", "-preset", "fast", "-profile:v", "main", "-pix_fmt", "yuv420p",
+            "-b:v", "${ak}k", "-maxrate", "${ak}k", "-bufsize", "${ak * 2u64}k",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", tmp.clone(),
+        ]
+        let _ = run_proc_ok("ffmpeg", args)?
+        if ((std.sys.Fs.stat(tmp)?).len <= cap_bytes || ak <= 200u64) { break }
+    }
+    let final_bytes = (std.sys.Fs.stat(tmp)?).len
+    std.sys.Fs.rename(tmp, share_mp4)?
+    ShareExport { path: share_mp4.clone(), method: "transcode", size_mb: final_bytes.to_f64() / (1024.0 * 1024.0), under_cap: final_bytes <= cap_bytes }
+}

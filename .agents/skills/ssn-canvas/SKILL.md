@@ -6,29 +6,27 @@ license: MIT
 
 # SSN Offline Review, Annotation & Diagram Canvas
 
-Launch a 100% offline `127.0.0.1` loopback review surface for Markdown plans (`.ai/` specs, `DESIGN.md`, `UX.md`), local HTML mockups, and `.diagram.json` / `.diagram.md` architecture specs, or compile `< 35 KiB` zero-CDN interactive SVG/HTML diagrams directly from compact pipe-row or JSON definitions.
+Launch a 100% offline `127.0.0.1` loopback review surface for Markdown plans (`.ai/` specs, `STORY.md`), local HTML mockups (`storyboard-preview.html`), and `.diagram.json` / `.diagram.md` architecture specs, or compile `< 35 KiB` zero-CDN interactive SVG/HTML diagrams directly via the native Blood `ssn-canvas` binary (`std.sys.Net`, zero `pkg/tls`).
 
 ## 1. CLI Workflow
 
-Use [scripts/canvas-cli.mjs](scripts/canvas-cli.mjs) (backed by [scripts/canvas-server.mjs](scripts/canvas-server.mjs), [scripts/canvas-ui.mjs](scripts/canvas-ui.mjs), and [scripts/diagram-svg.mjs](scripts/diagram-svg.mjs)):
-
 ```bash
-node .agents/skills/ssn-canvas/scripts/canvas-cli.mjs render ./system.diagram.md --out ./system.html --json
-node .agents/skills/ssn-canvas/scripts/canvas-cli.mjs open ./UX.md --port 4517 --json
-node .agents/skills/ssn-canvas/scripts/canvas-cli.mjs await --port 4517 --timeout 120000 --json
-node .agents/skills/ssn-canvas/scripts/canvas-cli.mjs pending --port 4517 --json
-node .agents/skills/ssn-canvas/scripts/canvas-cli.mjs stop --port 4517 --json
+.blood-bin/ssn-canvas render ./system.diagram.json --out ./system.html --json
+.blood-bin/ssn-canvas open ./STORY.md --port 4517 --foreground --json
+.blood-bin/ssn-canvas await --port 4517 --timeout 120000 --json
+.blood-bin/ssn-canvas pending --port 4517 --json
+.blood-bin/ssn-canvas stop --port 4517 --json
 ```
 
-### Supported Commands & Diagram Kinds
+### Supported Commands
 
-- `render <spec-file> [--out <file.html|file.svg>]`: compile a JSON or pipe-row diagram spec (`architecture`, `workflow`, `sequence`, `pr-delta`, or conclusion-first `explainer`) into a `< 35 KiB` offline HTML Reach-Lens viewer or standalone `.svg`. `pr-delta` maps encode `added`, `modified`, `removed` (dashed ghost-in-place), and 1-hop `unchanged` context while rejecting subjective risk verdicts.
-- `open <file>`: start a loopback review server for `.md`, `.html`, `.diagram.json`, or `.diagram.md` targets.
-- `await`: long-poll `/api/await` with claim-TTL recovery until the human reviewer posts annotations or an `approved` / `changes_requested` verdict.
+- `render <spec-file> [--out <file.html|file.svg>]`: compile a JSON or arrow-line Markdown diagram spec into a `< 35 KiB` offline HTML viewer or standalone `.svg`.
+- `open` / `serve <file> [--port 4517] [--foreground] [--state-dir dir] [--dry-run]`: start the loopback review server for `.md` or `.html` targets.
+- `await`: poll `/api/await` and acknowledge delivered feedback via `/api/ack`.
 - `pending` / `stop`: inspect queued notes or shut down the loopback server cleanly.
 
 ## 2. Security & Offline Guarantees
 
-1. **Loopback-only binding & DNS-rebinding defense**: binds strictly to `127.0.0.1` and validates `Host` and `Origin` headers against loopback allowlists.
-2. **Strict offline Content Security Policy**: serves every page with `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'` — zero external scripts, fonts, logos, or network calls.
-3. **Symlink-safe reads & Shadow-DOM isolation**: reads targets with `O_NOFOLLOW` and `lstat` checks, encapsulates review controls in Shadow DOM, and live-reloads file edits over `/api/events`.
+1. **Loopback-only binding & DNS-rebinding defense**: binds strictly to `127.0.0.1` (`Ipv4Addr { addr: 0x7f00_0001u32 }`) and validates `Host` (`421`) and `Origin` (`403`) headers against loopback allowlists.
+2. **Strict offline Content Security Policy**: serves HTML with `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'`, zero external scripts, fonts, logos, or network calls.
+3. **Symlink-safe reads**: rejects symlinks, non-regular files, and payloads above 8 MiB via `lstat` and `read_regular_bounded_nofollow`.

@@ -4,7 +4,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node .agents/hooks/ssn-lifecycle.mjs --event=SessionStart --harness=antigravity",
+        "command": ".blood-bin/ssn-hooks lifecycle --event=SessionStart --harness=antigravity",
         "timeout": 10
       }
     ],
@@ -14,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node .agents/hooks/ssn-pre-tool.mjs --harness=antigravity",
+            "command": ".blood-bin/ssn-hooks pre-tool --harness=antigravity",
             "timeout": 10
           }
         ]
@@ -23,7 +23,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node .agents/hooks/ssn-lifecycle.mjs --event=Stop --harness=antigravity",
+        "command": ".blood-bin/ssn-hooks lifecycle --event=Stop --harness=antigravity",
         "timeout": 15
       }
     ]

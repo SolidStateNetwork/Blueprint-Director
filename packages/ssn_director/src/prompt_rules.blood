@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// 7-rule Delta-Motion AI video prompt compiler (pure, zero capabilities).
+namespace ssn_director
+
+@derive(std.Json, Eq, Show)
+pub struct PromptReport {
+    pub ok: bool,
+    pub mode: str,
+    pub word_count: u64,
+    pub non_dialogue_word_count: u64,
+    pub dialogue_word_count: u64,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+    pub rewrite_hints: Vec<str>,
+}
+
+priv fn count_words(text: str) -> u64 {
+    let n: u64 = 0u64
+    let in_w = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if (ws) { in_w = false } else if (!in_w) { in_w = true; n = n + 1u64 }
+    }
+    n
+}
+
+priv fn is_word_ch(b: u8) -> bool {
+    ssn_common.is_ascii_alnum(b) || b == 95u8 || b == 45u8
+}
+
+priv fn has_word(lower: str, word: str) -> bool {
+    let pos: u64 = 0u64
+    let wlen = word.len()
+    let tlen = lower.len()
+    while (pos < tlen) {
+        let idx = ssn_common.find_opt(lower, word, pos) ?? return false
+        let ok_l = idx == 0u64 || !is_word_ch(lower.byte(idx - 1u64))
+        let end = idx + wlen
+        let ok_r = end >= tlen || !is_word_ch(lower.byte(end))
+        if (ok_l && ok_r) { return true }
+        pos = idx + 1u64
+    }
+    false
+}
+
+priv fn strip_quoted_dialogue(text: str) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let spoken = std.bytes.Bytes.new()
+    let dialogue_words: u64 = 0u64
+    let in_q = false
+    let close_cp: u32 = 0u32
+    let idx: u64 = 0u64
+    while (idx < text.len()) {
+        let d = std.text.decode_char(text, idx)
+        let cp: u32 = d.c
+        if (!in_q) {
+            if (cp == 34u32) { in_q = true; close_cp = 34u32 }
+            else if (cp == 0x201Cu32) { in_q = true; close_cp = 0x201Du32 }
+            else if (cp == 0x201Eu32) { in_q = true; close_cp = 0x201Cu32 }
+            else if (cp == 0x00ABu32) { in_q = true; close_cp = 0x00BBu32 }
+            else { out.push_str(text[idx..(idx + d.len)]) }
+        } else {
+            let ends = cp == close_cp || (close_cp == 0x201Cu32 && cp == 0x201Du32)
+            if (ends) {
+                let s = match try spoken.to_str() { .Ok(v) => v, .Err(_) => "" }
+                dialogue_words = dialogue_words + count_words(s)
+                spoken.clear()
+                out.push_str(" DIALOGUE ")
+                in_q = false
+            } else {
+                spoken.push_str(text[idx..(idx + d.len)])
+            }
+        }
+        idx = idx + d.len
+    }
+    if (in_q) {
+        let rem = match try spoken.to_str() { .Ok(v) => v, .Err(_) => "" }
+        out.push_str(rem)
+    }
+    let clean = match try out.to_str() { .Ok(v) => v, .Err(_) => text.clone() }
+    (clean, dialogue_words)
+}
+
+priv fn has_deprecated_tag(prompt: str) -> Vec<str> {
+    let up = std.text.ascii_lower_str(prompt)
+    let tags = ["first_frame", "last_frame", "image_ref", "video_ref", "style_ref", "ref_image"]
+    let found: Vec<str> = []
+    for t in tags {
+        if (up.contains("<${t}") || up.contains("</${t}")) { found.push(t.clone()) }
+    }
+    found
+}
+
+priv fn starts_with_any(s: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if (s.starts_with(p)) { return true }
+    }
+    false
+}
+
+priv fn extract_after_phrase(lower: str, phrase: str, allow_prefixes: [str], mut flagged: Vec<str>) {
+    let pos: u64 = 0u64
+    let tlen = lower.len()
+    let plen = phrase.len()
+    while (pos < tlen) {
+        let idx = ssn_common.find_opt(lower, phrase, pos) ?? return
+        let ok_l = idx == 0u64 || !is_word_ch(lower.byte(idx - 1u64))
+        let after = idx + plen
+        if (ok_l && after < tlen && (lower.byte(after) == 32u8 || lower.byte(after) == 9u8 || lower.byte(after) == 10u8)) {
+            let cur = after
+            while (cur < tlen && (lower.byte(cur) == 32u8 || lower.byte(cur) == 9u8)) { cur = cur + 1u64 }
+            let end = cur
+            while (end < tlen && lower.byte(end) != 46u8 && lower.byte(end) != 44u8 && lower.byte(end) != 10u8 && lower.byte(end) != 59u8 && (end - cur) < 32u64) {
+                end = end + 1u64
+            }
+            let tail = lower[cur..end].trim()
+            if (tail.len() > 0u64 && !starts_with_any(tail, allow_prefixes)) {
+                flagged.push("${phrase} ${tail}")
+            }
+        }
+        pos = idx + 1u64
+    }
+}
+
+pub fn validate_video_prompt(prompt: str, mode: str) -> PromptReport fails { std.Malformed } {
+    if (mode != "i2v" && mode != "t2v" && mode != "dual") { fail std.Malformed { at: 0u64 } }
+    let clean = prompt.trim()
+    let (non_dialogue, dialogue_words) = strip_quoted_dialogue(clean)
+    let lower_full = std.text.ascii_lower_str(clean)
+    let lower_prose = std.text.ascii_lower_str(non_dialogue)
+    let word_count = count_words(clean)
+    let non_dialogue_words = count_words(non_dialogue)
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let hints: Vec<str> = []
+
+    if (word_count < 10u64) {
+        errors.push("Prompt is too short (< 10 words); provide the 6-line Delta-Motion shot brief.")
+    }
+    let has_single = lower_full.contains("single continuous") || lower_full.contains("unbroken shot") || lower_full.contains("one continuous shot")
+    let has_no_cuts = lower_full.contains("no scene cuts") || lower_full.contains("no internal cuts") || lower_full.contains("zero cuts")
+    if (!(has_single && has_no_cuts)) {
+        errors.push("Rule 1: Missing continuity lock ('Single continuous unbroken shot, no scene cuts.').")
+        hints.push("Start line 1 with: Single continuous unbroken shot, no scene cuts.")
+    }
+    let dep = has_deprecated_tag(clean)
+    if (dep.len() > 0u64) {
+        errors.push("Rule 2: Deprecated reference tag(s) rejected: ${std.text.join(dep, ", ")}.")
+        hints.push("Use plain English instead: Use the attached image as the exact opening frame.")
+    }
+    if (mode == "i2v") {
+        let has_anchor = lower_full.contains("opening frame") || lower_full.contains("starting frame") || lower_full.contains("first frame") || lower_full.contains("attached image") || lower_full.contains("attached frame")
+        if (!has_anchor) {
+            errors.push("Rule 3: Missing plain-English I2V frame anchor ('Use the attached image as the exact opening frame.').")
+        }
+        if (non_dialogue_words > 120u64 || word_count > 160u64) {
+            errors.push("Rule 3: I2V prompt exceeds compact budget (${non_dialogue_words}/120 non-dialogue words, ${word_count}/160 total words).")
+            hints.push("Trim static visual description and keep only camera, delta motion, anchor line, and sound design.")
+        }
+        if (!lower_prose.contains("remain") && !lower_prose.contains("unchanged") && !lower_prose.contains("still") && !lower_prose.contains("locked-off") && !lower_prose.contains("consistent")) {
+            warnings.push("Rule 3: Consider adding 'Background, lighting, and wardrobe remain completely still and unchanged.'")
+        }
+    } else if (mode == "dual" && (non_dialogue_words > 130u64 || word_count > 170u64)) {
+        errors.push("Rule 3: Dual-frame prompt exceeds compact budget (${non_dialogue_words}/130 non-dialogue words, ${word_count}/170 total words).")
+    }
+
+    let allow_imp = ["cut", "cuts", "scene cut", "internal cut", "add music", "include music", "play music"]
+    let allow_no = ["scene cut", "internal cut", "jump cut", "camera cut", "cut", "music", "background music", "musical", "score", "soundtrack", "dialogue", "speech", "voice", "vocal", "narration", "subtitle", "caption"]
+    let flagged: Vec<str> = []
+    extract_after_phrase(lower_prose, "do not", allow_imp, mut flagged)
+    extract_after_phrase(lower_prose, "don't", allow_imp, mut flagged)
+    extract_after_phrase(lower_prose, "does not", allow_imp, mut flagged)
+    extract_after_phrase(lower_prose, "doesn't", allow_imp, mut flagged)
+    extract_after_phrase(lower_prose, "never", allow_imp, mut flagged)
+    extract_after_phrase(lower_prose, "avoid", allow_imp, mut flagged)
+    extract_after_phrase(lower_prose, "no", allow_no, mut flagged)
+    extract_after_phrase(lower_prose, "without", allow_no, mut flagged)
+    extract_after_phrase(lower_prose, "zero", allow_no, mut flagged)
+    if (flagged.len() > 0u64) {
+        errors.push("Rule 4: Visual negation backfire detected: ${std.text.join(flagged, ", ")}.")
+        hints.push("Rewrite visual exclusions as positive visible states (for example 'stays latched shut' or 'empty room').")
+    }
+
+    let buzz_words = ["4k", "8k", "uhd", "hyperrealistic", "hyper-realistic", "ultra-realistic", "ultrarealistic", "masterpiece", "best quality", "award-winning", "photorealistic", "trending on artstation", "unreal engine"]
+    let buzz_hits: Vec<str> = []
+    for bw in buzz_words {
+        if (lower_prose.contains(bw) && (bw.contains(" ") || bw.contains("-") || has_word(lower_prose, bw))) {
+            buzz_hits.push(bw.clone())
+        }
+    }
+    if (buzz_hits.len() > 0u64) {
+        errors.push("Rule 5: Inert AI buzzword(s) rejected: ${std.text.join(buzz_hits, ", ")}.")
+        hints.push("Replace buzzwords with concrete focal length, light source direction, and surface texture.")
+    }
+    let has_opt = lower_prose.contains("mm") || has_word(lower_prose, "lens") || has_word(lower_prose, "anamorphic") || has_word(lower_prose, "shallow") || has_word(lower_prose, "tungsten") || has_word(lower_prose, "daylight") || has_word(lower_prose, "backlight") || has_word(lower_prose, "chiaroscuro") || has_word(lower_prose, "dolly") || has_word(lower_prose, "tripod") || has_word(lower_prose, "handheld")
+    if (has_word(lower_prose, "cinematic") && !has_opt) {
+        warnings.push("Rule 5: 'cinematic' appears without concrete lens or lighting terms.")
+    }
+
+    let is_static = has_word(lower_prose, "static") || lower_prose.contains("locked-off")
+    let is_moving = has_word(lower_prose, "dolly") || lower_prose.contains("push-in") || lower_prose.contains("pull-back") || has_word(lower_prose, "pan") || has_word(lower_prose, "pans") || has_word(lower_prose, "panning") || has_word(lower_prose, "tracking") || has_word(lower_prose, "orbit") || has_word(lower_prose, "crane") || has_word(lower_prose, "whip")
+    if (is_static && is_moving) {
+        errors.push("Rule 6: Conflicting camera directives (static/locked-off combined with moving camera verb).")
+        hints.push("Pick either a locked-off tripod shot or ONE smooth camera move.")
+    }
+
+    let has_audio_label = lower_full.contains("sound design:") || lower_full.contains("audio:")
+    let has_music_stop = lower_full.contains("no music") || lower_full.contains("no background music") || lower_full.contains("no musical score")
+    if (!(has_audio_label && has_music_stop)) {
+        errors.push("Rule 7: Missing 'Sound design: ...' directive and explicit 'No background music.' clause.")
+        hints.push("End with: Sound design: <room tone, physical foley, dialogue or No dialogue>. No background music.")
+    }
+
+    PromptReport {
+        ok: errors.len() == 0u64,
+        mode: mode.clone(),
+        word_count,
+        non_dialogue_word_count: non_dialogue_words,
+        dialogue_word_count: dialogue_words,
+        errors,
+        warnings,
+        rewrite_hints: hints,
+    }
+}

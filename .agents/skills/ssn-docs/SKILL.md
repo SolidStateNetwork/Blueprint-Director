@@ -12,6 +12,7 @@ Use this skill when creating, redesigning, or synchronizing `README.md` or local
 
 - Every claim, command, flag, directory path, and feature must match the current repository files and verified tool output.
 - Write plain, concise English. Omit marketing superlatives, inflated adjectives, unverified benchmarks, and vague promises.
+- Never emit `U+2014` em dashes; use commas, periods, colons, or parentheses.
 - Keep navigation readable: short sections, scannable tables for reference data, and copy-pasteable commands without hidden prerequisites.
 - Use relative links for repository files and confirm every linked path exists before finishing.
 
@@ -21,8 +22,8 @@ Choose the minimal structure matching the repository:
 
 ### A. Template or Starter Repository
 1. One-sentence purpose statement and what is included
-2. Requirements (exact runtime versions, zero-dependency guarantees if true)
-3. Quick start (clone/init, first verification command)
+2. Requirements (exact pinned Blood version, clang, FFmpeg)
+3. Quick start (bootstrap, init, first verification command)
 4. Directory layout (real top-level paths only)
 5. Governance and customization workflow
 6. Verification commands table
@@ -57,7 +58,7 @@ Choose the minimal structure matching the repository:
 
 When updating an existing `README.md`:
 
-- Compare documented scripts, flags, and file trees directly against the repo.
-- Remove references to deleted tools, renamed directories, or unused packages.
+- Compare documented commands, flags, and file trees directly against the repo.
+- Remove references to deleted legacy tools, renamed directories, or unused packages.
 - Verify no internal draft notes, personal filesystem paths, or placeholder values remain.
-- Run Markdown link verification (`node .agents/skills/ssn-dev/scripts/worktree-board.mjs --strict`) after editing.
+- Run Markdown link and hygiene verification (`.blood-bin/ssn-blueprint verify`) after editing.

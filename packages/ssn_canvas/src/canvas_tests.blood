@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Tests for loopback security checks, zero-CDN diagram rendering, and HTTP route handling.
+namespace ssn_canvas
+
+test "loopback host and origin validation rejects non-loopback requests" {
+    let ok_req = HttpRequest { method: "GET", path: "/api/health", query: "", host: "127.0.0.1:4517", origin: "http://127.0.0.1:4517", has_origin: true, body: "" }
+    let (ok, _, _) = validate_loopback_request(ok_req, 4517u16)
+    assert ok
+
+    let evil_host = HttpRequest { method: "GET", path: "/", query: "", host: "evil.example:4517", origin: "", has_origin: false, body: "" }
+    let (ok2, c2, _) = validate_loopback_request(evil_host, 4517u16)
+    assert !ok2 && c2 == 421u64
+
+    let evil_origin = HttpRequest { method: "POST", path: "/api/verdict", query: "", host: "127.0.0.1:4517", origin: "https://attacker.example", has_origin: true, body: "" }
+    let (ok3, c3, _) = validate_loopback_request(evil_origin, 4517u16)
+    assert !ok3 && c3 == 403u64
+}
+
+test "diagram renderer produces compact zero-CDN offline HTML and SVG" {
+    let raw = "{\"title\":\"Pipeline Flow\",\"kind\":\"architecture\",\"nodes\":[{\"id\":\"a\",\"label\":\"Story\",\"sub\":\"Stage 1\"},{\"id\":\"b\",\"label\":\"Render\",\"sub\":\"Stage 6\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"approved\"}]}"
+    let spec = parse_diagram_spec(raw)?
+    let html = render_diagram_html(spec)
+    assert html.len() < 35_000u64
+    assert html.contains("<svg")
+    assert html.contains("Pipeline Flow")
+    assert !html.contains("https://") && !html.contains("cdn.")
+}
+
+test "canvas routes support annotation verdict await ack and CSP" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssn-canvas-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target = std.path.join(tmp.path(), "STORY.md")
+        ssn_common.atomic_write_text(target, "# Test Story\n")?
+        let st = CanvasState { target_file: target, status: "open", revision: 1u64, annotations: [], has_verdict: false, verdict: Verdict { id: "", decision: "", summary: "", delivered: true }, stop_requested: false }
+
+        let get_root = handle_request(HttpRequest { method: "GET", path: "/", query: "", host: "127.0.0.1:4517", origin: "", has_origin: false, body: "" }, mut st, 4517u16)
+        assert get_root.status == 200u64 && get_root.is_html
+        let raw_http = format_http_response(get_root)
+        assert raw_http.contains("Content-Security-Policy: default-src 'none'")
+
+        let r_note = handle_request(HttpRequest { method: "POST", path: "/api/annotations", query: "", host: "127.0.0.1:4517", origin: "", has_origin: false, body: "{\"kind\":\"comment\",\"comment\":\"Tighten S02\"}" }, mut st, 4517u16)
+        assert r_note.status == 201u64
+
+        let r_verdict = handle_request(HttpRequest { method: "POST", path: "/api/verdict", query: "", host: "127.0.0.1:4517", origin: "", has_origin: false, body: "{\"decision\":\"approved\",\"summary\":\"Looks good\"}" }, mut st, 4517u16)
+        assert r_verdict.status == 200u64 && st.status == "approved"
+
+        let r_await = handle_request(HttpRequest { method: "GET", path: "/api/await", query: "", host: "127.0.0.1:4517", origin: "", has_origin: false, body: "" }, mut st, 4517u16)
+        assert r_await.body.contains("\"status\":\"feedback\"") && r_await.body.contains("Tighten S02")
+
+        let _ = handle_request(HttpRequest { method: "POST", path: "/api/ack", query: "", host: "127.0.0.1:4517", origin: "", has_origin: false, body: "{}" }, mut st, 4517u16)
+        let r_await2 = handle_request(HttpRequest { method: "GET", path: "/api/await", query: "", host: "127.0.0.1:4517", origin: "", has_origin: false, body: "" }, mut st, 4517u16)
+        assert r_await2.body.contains("\"status\":\"waiting\"")
+    }
+}

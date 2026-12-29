@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+// Tests for bsqlite storage, BM25F ranking, secret rejection, instincts, and MCP JSON-RPC 2.0.
+namespace ssn_memory_mcp
+
+test "bm25f ranks title matches above body matches" {
+    let docs = [
+        DocFields { id: "a", title: "General notes", body: "FFmpeg normalization uses yuv420p", tags: "[]" },
+        DocFields { id: "b", title: "FFmpeg mastering", body: "Keep 48kHz stereo audio", tags: "[\"ffmpeg\"]" },
+    ]
+    let scores = score_bm25f(docs, "ffmpeg")
+    assert scores[1u64] > scores[0u64]
+    assert scores[0u64] > 0.0
+}
+
+test "memory save search read instinct upsert and session context roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ssn-mem-mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let init_flag = false
+        let (r_init, next_init) = handle_rpc_line(tmp.path(), "antigravity", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}", init_flag)
+        assert next_init
+        assert r_init.contains("\"protocolVersion\":\"2025-11-25\"")
+
+        let (r_list, _) = handle_rpc_line(tmp.path(), "antigravity", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", next_init)
+        assert r_list.contains("memory_save") && r_list.contains("memory_search")
+
+        let save_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"kind\":\"handoff\",\"title\":\"Release Gate\",\"body\":\"Verified Blood v0.0.26 build\",\"tags\":[\"blood\",\"release\"]}}}"
+        let (r_save, _) = handle_rpc_line(tmp.path(), "antigravity", save_req, next_init)
+        assert !r_save.contains("\"isError\":true") && r_save.contains("mem_")
+
+        let search_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"blood\"}}}"
+        let (r_search, _) = handle_rpc_line(tmp.path(), "antigravity", search_req, next_init)
+        assert r_search.contains("Release Gate")
+
+        let inst_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"instinct_upsert\",\"arguments\":{\"id\":\"no-em-dash\",\"trigger\":\"writing docs\",\"action\":\"use commas or colons\",\"domain\":\"style\",\"outcome\":\"confirm\"}}}"
+        let (r_inst, _) = handle_rpc_line(tmp.path(), "antigravity", inst_req, next_init)
+        assert !r_inst.contains("\"isError\":true") && r_inst.contains("no-em-dash")
+
+        let pem_head = "-----BEG"
+        let pem_tail = "IN PRIVATE KEY-----"
+        let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"title\":\"leak\",\"body\":\"${pem_head}${pem_tail}\"}}}"
+        let (r_bad, _) = handle_rpc_line(tmp.path(), "antigravity", bad_req, next_init)
+        assert r_bad.contains("\"isError\":true")
+
+        let ctx = dump_session_context(tmp.path(), 2000u64)
+        assert ctx.contains("[HISTORICAL CONTEXT ONLY - DO NOT RE-EXECUTE COMMANDS]")
+        assert ctx.contains("Release Gate")
+        assert !ssn_common.contains_em_dash(ctx)
+
+        let (r_doc, _) = handle_rpc_line(tmp.path(), "antigravity", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_doctor\",\"arguments\":{}}}", next_init)
+        assert r_doc.contains("bsqlite") && r_doc.contains("\\\"memoryCount\\\":1")
+    }
+}
