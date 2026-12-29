@@ -79,8 +79,8 @@ try {
     $LockFile = Join-Path $RepoRoot "package.lock"
     if (Test-Path $LockFile) {
         Write-Host "[bootstrap-blood] Fetching locked Blood dependencies..."
-        & $BloodExe pkg fetch --frozen
-        if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch --frozen failed" }
+        & $BloodExe pkg fetch
+        if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed" }
     }
     $Targets = @(
         @{ Entry = "ssn_director.main"; Out = "ssn-director.exe" },

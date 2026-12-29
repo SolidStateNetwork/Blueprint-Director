@@ -132,7 +132,7 @@ cd -- "$REPO_ROOT"
 
 if [ -f "${REPO_ROOT}/package.lock" ]; then
   echo "[bootstrap-blood] Fetching locked Blood dependencies..."
-  blood pkg fetch --frozen
+  blood pkg fetch
 fi
 
 build_target() {
