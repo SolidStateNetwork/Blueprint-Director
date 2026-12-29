@@ -1,0 +1,42 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/mcp.json
+
+# Python & Node Caches and Artifacts
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+dist/
+build/
+shots/
+
+# Blueprint v3 Local Memory & Generated Multi-Harness Projections
+.ai/.local/
+.agents/install-state.json
+.agents/rules/
+.claude/
+.cursor/skills/
+.cursor/agents/
+.cursor/rules/stack-*.mdc
+.codex/
+.opencode/
+.github/agents/
+.github/instructions/
+
+# Runtime Story Workspaces (keep inbox directory tracked)
+workspace/*
+!workspace/inbox/
+workspace/inbox/*
+!workspace/inbox/.gitkeep
